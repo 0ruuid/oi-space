@@ -1,0 +1,15 @@
+# SwiftPM and Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+xcuserdata/
+
+# Local configuration and build artifacts
+.DS_Store
+.env*
+*.app/
+*.iconset/
+*.icns
+/Resources/Assets.car
+/shots/

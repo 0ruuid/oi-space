@@ -1,0 +1,38 @@
+import Foundation
+
+public struct Block: Codable, Identifiable, Equatable, Sendable {
+    public var id = UUID()
+    public var kind: Kind
+    public var text: String
+    public var checked = false
+    public var styles: [InlineStyle]? = nil
+    public var codeLanguage: String? = nil
+    public var codeWrap: Bool? = nil
+    public var headingLevel: Int? = nil
+    public var embed: DocumentEmbed? = nil
+    public static let embedCharacter = "\u{FFFC}"
+
+    public struct InlineStyle: Codable, Equatable, Sendable {
+        public var start: Int
+        public var length: Int
+        public var format: Format
+        public init(start: Int, length: Int, format: Format) {
+            self.start = start; self.length = length; self.format = format
+        }
+    }
+    public enum Format: String, Codable, CaseIterable, Sendable { case bold, italic, underline, strike, inlineCode }
+
+    public enum Kind: String, Codable, CaseIterable, Sendable {
+        case paragraph, heading, bullet, numbered, todo, quote, code, divider, embed
+    }
+
+    public init(_ text: String = "", kind: Kind = .paragraph) {
+        self.kind = kind
+        self.text = text
+    }
+
+    public init(embed: DocumentEmbed) {
+        self.init(Self.embedCharacter, kind: .embed)
+        self.embed = embed
+    }
+}

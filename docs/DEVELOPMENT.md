@@ -1,0 +1,55 @@
+# 开发说明
+
+## 源码边界
+
+- `Sources/OiSpace/App.swift`：应用入口、窗口和外观配置。
+- `Sources/OiSpace/Workspace/`：目录树、标签页、工作区切换和应用层存储。
+- `Sources/OiSpace/Editor/`：原生文本编辑器、区块交互、Markdown 界面与媒体嵌入。
+- `Sources/OiSpace/Board/`：看板、任务详情和属性编辑。
+- `Sources/OiSpace/UI/`：共用控件、设计样式及窗口适配。
+- `Sources/OiSpace/Development/`：样例快照数据与窗口截图工具。
+- `Sources/OiSpaceKit/`：独立于 SwiftUI 和 AppKit 的数据模型、编辑规则与文件读写。
+
+## 构建
+
+```sh
+./build.sh                 # Release，安装到 ~/Applications/OiSpace.app
+./build.sh --debug         # Debug
+./build.sh --open          # 安装并打开应用
+```
+
+`OISPACE_BUILD_DIR` 可覆写构建目录，默认值为 `~/Library/Developer/OiSpace/build`。`SIGN_IDENTITY` 默认值为 `-`（ad hoc）。脚本在替换已安装的应用前检查候选包的元数据和签名，不修改应用数据目录。图标构建使用 `Resources/Icon/AppIcon.png`；图标矢量源和图层规格也保存在同目录。
+
+## 检查
+
+```sh
+swift test
+./tools/grid-lint.sh
+```
+
+`./tools/selftest.sh` 与 `swift test` 运行同一套测试，前者使用构建脚本的缓存路径。
+
+安装应用后，在有图形桌面的本机运行 `./tools/snap.sh`。脚本以独立样例数据生成浅色与深色截图，最后输出结果目录。不需要打开真实工作区。以下命令只生成 README 所用的示例页面：
+
+```sh
+shots=$(mktemp -d /tmp/oi-space-readme.XXXXXX)
+app="$HOME/Applications/OiSpace.app/Contents/MacOS/OiSpace"
+for page in board editor; do
+  APP_STORE="$shots/$page.json" APP_PAGE="$page" APP_APPEARANCE=light \
+    APP_SNAPSHOT="$shots/$page.png" "$app"
+done
+swift tools/check-layout.swift "$shots"/*-layout.json
+```
+
+`APP_STORE` 仅接受 `/tmp/` 下的路径。运行交互式样例时可设置 `APP_SEED=1`。不要将真实工作区、附件或包含个人内容的截图加入仓库。
+
+## Git 提交
+
+`main` 保留可构建的版本。每次提交聚焦一个改动；提交信息采用 Conventional Commits 格式 `类型(范围): 摘要`，范围可省略。
+
+- `feat(editor): add block search`：新增功能。
+- `fix(board): preserve card order on move`：修复行为。
+- `docs: update build instructions`：更新文档。
+- `refactor(workspace): separate navigation state`：调整结构但不改变行为。
+
+提交前运行 `swift test`，界面变更另运行 `./tools/grid-lint.sh`。不要提交构建产物、真实工作区或本地凭据。

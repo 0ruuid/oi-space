@@ -1,0 +1,30 @@
+{
+  "name": "OiSpace",
+  "canvas": 1024,
+  "radius": 250,
+  "target_platforms": [
+    "macOS"
+  ],
+  "deliverable_type": "source-package",
+  "brief": "Original editorial die-cut sticker pair, with graphic ink black, off-white paper, and a single vermilion accent. An irregular handwritten block memo and a two-column task board sit separately on neutral warm porcelain. No copied marks, bound holes, color-block cards, or extra icon subjects.",
+  "layers": [
+    {
+      "name": "Porcelain Background",
+      "svg": {
+        "defs": "<linearGradient id=\"porcelain\" x1=\"0\" y1=\"0\" x2=\"0.8\" y2=\"1\"><stop stop-color=\"#F2F0EB\"/><stop offset=\"1\" stop-color=\"#E1DDD5\"/></linearGradient>",
+        "content": "<rect width=\"1024\" height=\"1024\" fill=\"url(#porcelain)\"/>"
+      },
+      "composer": {
+        "include": false
+      }
+    },
+    {
+      "name": "Ink Block Memo",
+      "svg": "<g transform=\"translate(347 444) rotate(-12)\">\n<path d=\"M-125-158Q-65-142 12-156L111-169Q147-174 153-140L177 106Q181 138 147 146L-114 183Q-153 188-156 151L-169-122Q-171-164-125-158Z\" fill=\"#C2BAB0\" transform=\"translate(0 8)\"/>\n<path d=\"M-125-158Q-65-142 12-156L111-169Q147-174 153-140L177 106Q181 138 147 146L-114 183Q-153 188-156 151L-169-122Q-171-164-125-158Z\" fill=\"#FFFEF9\"/>\n<path d=\"M-114-103Q-86-89-35-103L55-115Q70-117 72-103Q74-91 59-89L-28-76Q-78-65-117-77Q-129-81-125-93Q-122-104-114-103Z\" fill=\"#272626\"/>\n<path d=\"M-114-42Q-45-48 34-55L98-62Q110-63 111-51Q112-40 99-39L-113-19Q-126-18-127-30Q-128-41-114-42Z\" fill=\"#45413E\"/>\n<path d=\"M-110 13Q-82 9-55 10Q-44 10-42 21Q-41 32-53 33L-109 37Q-122 38-122 26Q-123 15-110 13Z\" fill=\"#45413E\"/>\n<path d=\"M-13 12L102 2Q114 1 115 13Q116 25 104 26L-10 35Q-22 36-23 25Q-25 14-13 12Z\" fill=\"#45413E\"/>\n<path d=\"M-104 75Q-51 62 34 62Q76 61 100 66Q109 68 106 77Q104 85 94 84Q64 80 33 83Q-46 85-100 96Q-112 98-113 88Q-114 78-104 75Z\" fill=\"#DC5842\"/>\n</g>"
+    },
+    {
+      "name": "Ink Kanban Sticker",
+      "svg": "<g transform=\"translate(670 604) rotate(13)\">\n<rect x=\"-171\" y=\"-126\" width=\"342\" height=\"252\" rx=\"52\" fill=\"#C2BAB0\" transform=\"translate(0 8)\"/>\n<rect x=\"-171\" y=\"-126\" width=\"342\" height=\"252\" rx=\"52\" fill=\"#FFFEF9\"/>\n<rect x=\"-151\" y=\"-106\" width=\"302\" height=\"212\" rx=\"36\" fill=\"#2B2928\"/>\n<rect x=\"-102\" y=\"-68\" width=\"76\" height=\"15\" rx=\"7.5\" fill=\"#E1DAD0\"/>\n<rect x=\"26\" y=\"-68\" width=\"76\" height=\"15\" rx=\"7.5\" fill=\"#E1DAD0\"/>\n<rect x=\"-116\" y=\"-32\" width=\"104\" height=\"48\" rx=\"13\" fill=\"#F6EFE4\"/>\n<rect x=\"-116\" y=\"33\" width=\"104\" height=\"39\" rx=\"12\" fill=\"#F6EFE4\"/>\n<rect x=\"12\" y=\"-32\" width=\"104\" height=\"48\" rx=\"13\" fill=\"#DC5842\"/>\n</g>"
+    }
+  ]
+}

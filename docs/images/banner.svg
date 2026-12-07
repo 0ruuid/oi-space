@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="352" viewBox="0 0 1200 352" role="img" aria-labelledby="title description">
+  <title id="title">OiSpace</title>
+  <desc id="description">An illustrated local workspace. A folder branches to a block document and a two-column task board, in ink, warm paper and coral.</desc>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#82776e" opacity=".25"/>
+    </pattern>
+    <clipPath id="tile"><rect width="1200" height="352" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="1200" height="352" fill="#242323"/>
+    <path d="M556 0H1200V352H556Z" fill="#2b2928"/>
+    <rect x="556" width="644" height="352" fill="url(#dots)"/>
+    <path d="M556 0V352" stroke="#4c4540"/>
+    <rect x="18" y="18" width="1164" height="316" rx="11" fill="none" stroke="#716760" opacity=".35"/>
+
+    <g font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+      <text x="78" y="93" fill="#f08c76" font-size="21" font-weight="600" letter-spacing="3">LOCAL WORKSPACE</text>
+      <text x="72" y="205" fill="#fcf7ef" font-size="120" font-weight="750" letter-spacing="-6">OiSpace</text>
+      <path d="M80 243H464" stroke="#73655b" stroke-width="1"/>
+      <text x="80" y="280" fill="#d1c5b8" font-size="24" font-weight="500">Documents and boards for macOS</text>
+    </g>
+
+    <!-- One folder, two page types. The shapes echo OiSpace's paper-and-ink app icon. -->
+    <g transform="translate(866 45)" fill="none" stroke="#f3b49d" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 4h11l6 6h19a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H5a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4Z" fill="#342c29"/>
+    </g>
+    <g fill="none" stroke="#997d70" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 6">
+      <path d="M889 86v20m0 0H720q-9 0-9 9v16m178-25h127q9 0 9 9v19"/>
+    </g>
+    <circle cx="889" cy="106" r="3" fill="#e9826b"/>
+
+    <!-- Block document -->
+    <g transform="translate(649 137) rotate(-7 83 78)">
+      <rect x="3" y="7" width="174" height="161" rx="13" fill="#171515" opacity=".72"/>
+      <rect width="174" height="161" rx="13" fill="#faf4ea"/>
+      <path d="M17 33h104" stroke="#33302e" stroke-width="7" stroke-linecap="round"/>
+      <path d="M17 51h54" stroke="#d87a66" stroke-width="3.5" stroke-linecap="round"/>
+      <g fill="#6f6259">
+        <circle cx="20" cy="74" r="2.6"/><circle cx="20" cy="90" r="2.6"/>
+      </g>
+      <path d="M30 74h113M30 90h88" stroke="#8e7f73" stroke-width="3" stroke-linecap="round"/>
+      <rect x="16" y="108" width="142" height="34" rx="5" fill="#eae0d4"/>
+      <path d="M27 121h66m-62 8h90" stroke="#998477" stroke-width="2.7" stroke-linecap="round"/>
+    </g>
+
+    <!-- Two-lane board -->
+    <g transform="translate(866 141) rotate(7 121 68)">
+      <rect x="3" y="7" width="242" height="145" rx="14" fill="#171515" opacity=".72"/>
+      <rect width="242" height="145" rx="14" fill="#272423" stroke="#faf4ea" stroke-width="4"/>
+      <path d="M18 24h57m62 0h70" stroke="#eee2d6" stroke-width="4" stroke-linecap="round"/>
+      <path d="M121 19v109" stroke="#574943"/>
+      <g fill="#eee2d6">
+        <rect x="16" y="41" width="92" height="37" rx="6"/>
+        <rect x="16" y="87" width="92" height="37" rx="6"/>
+      </g>
+      <rect x="135" y="41" width="92" height="37" rx="6" fill="#e98a74"/>
+      <path d="M25 54h42m-42 9h27m-27 37h58m61-46h55m-55 9h31" stroke="#5d4b44" stroke-width="3" stroke-linecap="round"/>
+      <path d="M25 110h72" stroke="#bea99a" stroke-width="3" stroke-linecap="round"/>
+      <path d="M25 110h43" stroke="#c56d59" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>
