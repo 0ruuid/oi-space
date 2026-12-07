@@ -63,18 +63,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          notes=(--notes-from-tag)
+          if [[ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != tag ]]; then
+            notes=(--generate-notes)
+          fi
           gh release create "$RELEASE_TAG" "$RUNNER_TEMP"/release/* \
-            --verify-tag --title "OiSpace $RELEASE_TAG" --latest --notes "$(cat <<'NOTES'
-          ### 下载与安装
-
-          下载 `macOS-universal.dmg`，打开后将 OiSpace 拖入「应用程序」文件夹。支持 macOS 15 或更高版本，适用于 Apple Silicon 和 Intel Mac。
-
-          此构建使用 ad hoc 签名，未经 Apple 公证，macOS 首次打开时可能阻止运行。可按系统提示在「系统设置 → 隐私与安全性」中处理，或按 README 从源码构建。随附 `.sha256` 文件用于核对 DMG 的 SHA-256。
-
-          ### 内容
-
-          - 原生块文档编辑与 Markdown 支持
-          - 可自定义任务列及属性的看板
-          - 多工作区、标签页与本地数据存储
-          NOTES
-          )"
+            --verify-tag --title "OiSpace $RELEASE_TAG" --latest "${notes[@]}"

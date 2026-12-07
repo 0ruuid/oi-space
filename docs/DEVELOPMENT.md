@@ -22,7 +22,7 @@
 
 ## 发布
 
-在 `main` 上推送 `vMAJOR.MINOR.PATCH` 标签。`.github/workflows/release.yml` 运行测试和布局检查，从标签设置应用版本，构建 arm64 和 x86_64 通用应用，随后发布 DMG 与 SHA-256 校验文件。版本包采用 ad hoc 签名，未接入 Apple 公证。
+在 `main` 上推送带注释的 `vMAJOR.MINOR.PATCH` 标签，标签注释作为发布说明。`.github/workflows/release.yml` 运行测试和布局检查，从标签设置应用版本，构建 arm64 和 x86_64 通用应用，随后发布 DMG 与 SHA-256 校验文件。版本包采用 ad hoc 签名，未接入 Apple 公证。
 
 可在本地通过 `./build.sh --universal` 生成通用应用，`OISPACE_APP_PATH` 可指定输出 `.app` 路径。随后用 `./tools/package-dmg.sh /path/to/OiSpace.app /path/to/OiSpace.dmg` 制作镜像。
 
@@ -59,3 +59,9 @@ swift tools/check-layout.swift "$shots"/*-layout.json
 - `refactor(workspace): separate navigation state`：调整结构但不改变行为。
 
 提交前运行 `swift test`，界面变更另运行 `./tools/grid-lint.sh`。不要提交构建产物、真实工作区或本地凭据。
+
+### 浮层交互
+
+- 普通菜单打开后，可直接右键或 Control 点按未被遮住的侧栏条目、标签页或看板卡片来切换菜单。左键点击菜单外只关闭菜单，不将该次点击传给底下的内容。
+- 搜索、重命名、空间编辑、附件插入、任务详情和删除确认隔离背景交互。系统对话框和文件选取器沿用原生行为。
+- 文档的 `/` 菜单、选区工具栏和区块菜单不锁住工作区；编辑器暂停交互时关闭这些浮层。
