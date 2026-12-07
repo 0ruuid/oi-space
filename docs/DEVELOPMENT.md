@@ -20,6 +20,12 @@
 
 `OISPACE_BUILD_DIR` 可覆写构建目录，默认值为 `~/Library/Developer/OiSpace/build`。`SIGN_IDENTITY` 默认值为 `-`（ad hoc）。脚本在替换已安装的应用前检查候选包的元数据和签名，不修改应用数据目录。图标构建使用 `Resources/Icon/AppIcon.png`；图标矢量源和图层规格也保存在同目录。
 
+## 发布
+
+在 `main` 上推送 `vMAJOR.MINOR.PATCH` 标签。`.github/workflows/release.yml` 运行测试和布局检查，从标签设置应用版本，构建 arm64 和 x86_64 通用应用，随后发布 DMG 与 SHA-256 校验文件。版本包采用 ad hoc 签名，未接入 Apple 公证。
+
+可在本地通过 `./build.sh --universal` 生成通用应用，`OISPACE_APP_PATH` 可指定输出 `.app` 路径。随后用 `./tools/package-dmg.sh /path/to/OiSpace.app /path/to/OiSpace.dmg` 制作镜像。
+
 ## 检查
 
 ```sh

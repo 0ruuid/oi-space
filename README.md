@@ -4,7 +4,13 @@
 
 OiSpace 是一款原生 macOS 项目工作空间，用于编写块文档和管理看板任务。无需账号，数据保存在本地。
 
-[界面预览](#界面预览) · [从源码构建](#从源码构建) · [开发说明](docs/DEVELOPMENT.md)
+[下载](#下载) · [界面预览](#界面预览) · [从源码构建](#从源码构建) · [开发说明](docs/DEVELOPMENT.md)
+
+## 下载
+
+前往 [GitHub Releases](https://github.com/0ruuid/oi-space/releases/latest) 下载 macOS 通用版 `.dmg`，打开后将 OiSpace 拖入「应用程序」文件夹。支持 macOS 15 或更高版本，适用于 Apple Silicon 和 Intel Mac。
+
+发布包使用 ad hoc 签名，未经 Apple 公证。若 macOS 阻止打开，可按「系统设置 → 隐私与安全性」中的提示操作，或[从源码构建](#从源码构建)。
 
 ## 界面预览
 
