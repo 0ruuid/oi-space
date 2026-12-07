@@ -6,8 +6,8 @@ extension View {
     /// cursor until the person clicks or presses Tab. Use it on every window
     /// and sheet, except one whose only job is typing (a search or quick-add
     /// panel focuses its field on purpose).
-    func noInitialFocus() -> some View {
-        background(WindowHook())
+    func noInitialFocus(onOpen: @escaping (NSWindow) -> Void = { _ in }) -> some View {
+        background(WindowHook(onOpen: onOpen))
     }
 
     /// Sizes a Form, List, or ScrollView to its content, up to `max` points.
@@ -36,43 +36,77 @@ private struct FitsContent: ViewModifier {
     }
 }
 
-/// A zero-size view that reaches the NSWindow it sits in.
+/// Runs after AppKit has attached the content and selected the initial responder.
 private struct WindowHook: NSViewRepresentable {
+    let onOpen: (NSWindow) -> Void
+
     func makeNSView(context: Context) -> Probe {
-        Probe()
+        let probe = Probe()
+        probe.onOpen = onOpen
+        return probe
     }
 
-    func updateNSView(_ probe: Probe, context: Context) {}
+    func updateNSView(_ probe: Probe, context: Context) { probe.onOpen = onOpen }
 
     final class Probe: NSView {
-        private var reopened = false
+        var onOpen: (NSWindow) -> Void = { _ in }
+        private var needsOpen = true
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
             NotificationCenter.default.removeObserver(self)
-            clear(window)
+            DispatchQueue.main.async { window.makeFirstResponder(nil) }
             // A closed window keeps its views. Clear again when it opens next time.
             NotificationCenter.default.addObserver(self, selector: #selector(willClose),
                                                    name: NSWindow.willCloseNotification, object: window)
             NotificationCenter.default.addObserver(self, selector: #selector(didBecomeKey),
                                                    name: NSWindow.didBecomeKeyNotification, object: window)
+            needsOpen = true
+            if window.isKeyWindow { didOpen(window) }
         }
 
         @objc private func willClose(_ note: Notification) {
-            reopened = true
+            needsOpen = true
         }
 
         @objc private func didBecomeKey(_ note: Notification) {
-            guard reopened, let window else { return }
-            reopened = false
-            clear(window)
+            if let window { didOpen(window) }
         }
 
-        /// AppKit picks a first control right after the window shows. Clear it after that.
-        private func clear(_ window: NSWindow) {
-            DispatchQueue.main.async { window.makeFirstResponder(nil) }
+        private func didOpen(_ window: NSWindow) {
+            guard needsOpen else { return }
+            needsOpen = false
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window, window.isKeyWindow else { return }
+                window.makeFirstResponder(nil)
+                onOpen(window)
+            }
         }
+    }
+}
+
+enum WorkspaceWindowSize {
+    nonisolated static func preferred(in bounds: CGRect) -> CGSize {
+        CGSize(width: (bounds.width * 0.94).rounded(.down), height: (bounds.height * 0.92).rounded(.down))
+    }
+
+    /// SwiftUI restores an existing frame before consulting the scene's new default.
+    @MainActor static func migrateLegacyDefault(_ window: NSWindow, defaults: UserDefaults = .standard) {
+        let key = "didAdoptLargeWorkspaceWindow"
+        guard !defaults.bool(forKey: key), !window.styleMask.contains(.fullScreen), let screen = window.screen else { return }
+        defaults.set(true, forKey: key)
+        let bounds = screen.visibleFrame
+        guard let frame = migratedFrame(from: window.frame, in: bounds) else { return }
+        window.setFrame(frame, display: true, animate: false)
+    }
+
+    nonisolated static func migratedFrame(from frame: CGRect, in bounds: CGRect) -> CGRect? {
+        guard abs(frame.width - 1120) <= 1, abs(frame.height - 720) <= 1 else { return nil }
+        let size = preferred(in: bounds)
+        guard size.width > frame.width || size.height > frame.height else { return nil }
+        return CGRect(x: (bounds.midX - size.width / 2).rounded(), y: (bounds.midY - size.height / 2).rounded(),
+                      width: size.width, height: size.height)
     }
 }
 

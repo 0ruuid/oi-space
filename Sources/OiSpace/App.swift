@@ -27,11 +27,18 @@ import OiSpaceKit
                 .preferredColorScheme(env["APP_APPEARANCE"] == "dark" ? .dark : env["APP_APPEARANCE"] == "light" ? .light : appearance.scheme)
                 .frame(minWidth: 760, minHeight: 520)
                 .background {
-                    if !isCaretSnapshot() { Color.clear.noInitialFocus() }
+                    if !isCaretSnapshot() {
+                        Color.clear.noInitialFocus { window in
+                            guard env["APP_STORE"] == nil, env["APP_SNAPSHOT"] == nil else { return }
+                            WorkspaceWindowSize.migrateLegacyDefault(window)
+                        }
+                    }
                 }
                 .background(WindowSnapshot())
         }
-        .defaultSize(width: 1120, height: 720)
+        .defaultWindowPlacement { _, context in
+            WindowPlacement(size: WorkspaceWindowSize.preferred(in: context.defaultDisplay.visibleRect))
+        }
         .windowStyle(.hiddenTitleBar)
         .commands { CommandGroup(replacing: .newItem) {} }
     }
