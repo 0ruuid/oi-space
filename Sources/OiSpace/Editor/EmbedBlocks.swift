@@ -50,7 +50,7 @@ struct EmbedEditor: View {
             if let error { Text(error).font(.caption).foregroundStyle(Color.red) }
             HStack(spacing: 8) {
                 if kind.fileType != nil {
-                    SheetButton(title: "选择本地文件…") { importer = true }.disabled(working)
+                    SheetButton(title: "选择本地文件") { importer = true }.disabled(working)
                 }
                 Spacer(minLength: 0)
                 if working { ProgressView().controlSize(.small) }

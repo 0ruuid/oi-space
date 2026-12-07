@@ -108,7 +108,7 @@ struct SpaceEditor: View {
             }
             if let error { Text(error).font(.caption).foregroundStyle(Color.red) }
             HStack(spacing: 8) {
-                SheetButton(title: "上传图片…", action: pickImage)
+                SheetButton(title: "上传图片", action: pickImage)
                 SheetButton(title: "恢复默认") { icon = nil; error = nil }.disabled(icon == nil)
                 Spacer(minLength: 0)
                 SheetButton(title: "取消", action: close)
