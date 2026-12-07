@@ -70,10 +70,36 @@ public struct Library: Codable, Equatable, Sendable {
         /// Older versions allowed folder visits. Keep page history, but don't resurrect a folder as a tab.
         public mutating func removeFolderVisits() {
             let folders = Set(nodes.lazy.filter { $0.kind == .folder }.map(\.id))
+            if let selection, folders.contains(selection) { expanded.formUnion(path(to: selection).map(\.id)) }
+            removeVisits(to: folders)
+        }
+
+        public func subtreeIDs(of root: UUID) -> Set<UUID> {
+            guard nodes.contains(where: { $0.id == root }) else { return [] }
+            let children = Dictionary(grouping: nodes, by: \.parent)
+            var ids = Set<UUID>()
+            var pending = [root]
+            while let id = pending.popLast() {
+                if ids.insert(id).inserted { pending.append(contentsOf: (children[id] ?? []).map(\.id)) }
+            }
+            return ids
+        }
+
+        @discardableResult public mutating func removeNode(_ id: UUID) -> Bool {
+            let removed = subtreeIDs(of: id)
+            guard !removed.isEmpty else { return false }
+            removeVisits(to: removed)
+            nodes.removeAll { removed.contains($0.id) }
+            expanded.subtract(removed)
+            return true
+        }
+
+        private mutating func removeVisits(to removed: Set<UUID>) {
+            guard !removed.isEmpty else { return }
             let original = session
             var state = original
             func cleaned(_ tab: Tab) -> Tab? {
-                let visits = tab.pages.enumerated().filter { $0.element.map { !folders.contains($0) } ?? true }
+                let visits = tab.pages.enumerated().filter { $0.element.map { !removed.contains($0) } ?? true }
                 guard !visits.isEmpty else { return nil }
                 var next = tab
                 next.pages = visits.map(\.element)
@@ -83,7 +109,6 @@ public struct Library: Codable, Equatable, Sendable {
             state.items = original.items.compactMap(cleaned)
             state.closed = original.closed.compactMap(cleaned)
             guard state != original else { return }
-            if let selection, folders.contains(selection) { expanded.formUnion(path(to: selection).map(\.id)) }
             if !state.items.contains(where: { $0.id == state.active }) { state.active = state.items.first?.id }
             apply(state)
         }

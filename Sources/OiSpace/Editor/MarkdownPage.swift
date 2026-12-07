@@ -10,6 +10,8 @@ struct MarkdownPage: View {
     let save: (String) -> Bool
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var sourceFocused: Bool
     @State private var draft: String
     @State private var saved: String
     @State private var tab = Tab.edit
@@ -43,6 +45,7 @@ struct MarkdownPage: View {
             Rectangle().fill(Color.rule).frame(height: 1)
             if tab == .edit {
                 TextEditor(text: $draft)
+                    .focused($sourceFocused)
                     .font(.system(size: 14, design: .monospaced)).lineSpacing(4)
                     .scrollContentBackground(.hidden).scrollIndicators(.hidden).foregroundStyle(Color.ink)
                     .padding(12).accessibilityLabel("Markdown 源码")
@@ -74,6 +77,7 @@ struct MarkdownPage: View {
         .alert("无法读取文件", isPresented: Binding(get: { fileError != nil }, set: { if !$0 { fileError = nil } })) {
             Button("关闭") { fileError = nil }
         } message: { Text(fileError ?? "") }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { sourceFocused = false } }
         .task(id: draft) {
             do { try await Task.sleep(for: .milliseconds(450)); _ = store() } catch {}
         }

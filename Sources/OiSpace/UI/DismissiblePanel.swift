@@ -1,4 +1,30 @@
+import AppKit
 import SwiftUI
+
+extension View {
+    // Apply before adding the foreground overlay, so only the layer behind it is disabled.
+    func interactionBlocked(_ blocked: Bool, allowsContextSwitch: Bool = false) -> some View {
+        disabled(blocked).allowsHitTesting(!blocked).accessibilityHidden(blocked)
+            .transformEnvironment(\.contextMenusBlocked) { $0 = $0 || (blocked && !allowsContextSwitch) }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var holdsMenuBackgroundAppearance = false
+}
+
+struct OverlayBackdrop: View {
+    var dimmed = false
+    let close: () -> Void
+
+    var body: some View {
+        Color.black.opacity(dimmed ? 0.22 : 0)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: close)
+            .onContinuousHover { phase in if case .active = phase { NSCursor.arrow.set() } }
+            .accessibilityHidden(true)
+    }
+}
 
 /// A modal panel within the workspace window. A backdrop click never reaches the underlying page.
 struct DismissiblePanel<Content: View>: View {
@@ -9,9 +35,7 @@ struct DismissiblePanel<Content: View>: View {
 
     var body: some View {
         ZStack {
-            Button(action: close) {
-                Color.black.opacity(0.22).contentShape(Rectangle())
-            }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
+            OverlayBackdrop(dimmed: true, close: close)
             content()
                 .foregroundStyle(Color.ink).tint(Color.primaryButton)
                 .background(Color.page, in: RoundedRectangle(cornerRadius: Corners.panel))

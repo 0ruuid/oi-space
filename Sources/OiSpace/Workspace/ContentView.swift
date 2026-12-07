@@ -19,6 +19,7 @@ struct ContentView: View {
     @State private var windowControlsInset: CGFloat = 72
     @State private var offset: CGFloat = 0
     @State private var prompt: NamePrompt?
+    @State private var deleteRequest: DeleteRequest?
     @State private var name = ""
     @State private var treeDrag: TreeDrag?
     @GestureState private var draggingTree = false
@@ -57,8 +58,15 @@ struct ContentView: View {
         let action: (String) -> Void
     }
 
+    private struct DeleteRequest {
+        let kind: String
+        let title: String
+        var consequence: String? = nil
+        let remove: () -> Bool
+    }
+
     private var showingDialog: Bool {
-        showingSearch || editingSpace != nil || embedRequest != nil || prompt != nil
+        showingSearch || editingSpace != nil || embedRequest != nil || prompt != nil || deleteRequest != nil
     }
 
     var body: some View {
@@ -87,6 +95,8 @@ struct ContentView: View {
                 } else if let space, let node, let board = node.board {
                     BoardPage(board: board, title: node.title, selection: $selectedTask, change: { edit in
                         editBoard(node, in: space, edit)
+                    }, requestDelete: { removal in
+                        askToDelete(removal, from: node, in: space)
                     }, rename: { title in
                         guard !title.isEmpty else { return false }
                         return store.editNode(node.id, in: space.id) { $0.title = title; return true }
@@ -113,20 +123,21 @@ struct ContentView: View {
         }
         .padding(.vertical, sidebar ? 8 : 0)
         .background(WindowControlsInset(value: $windowControlsInset))
-        .background(PageTabKeys(perform: handleTabKey))
         .ignoresSafeArea(.container, edges: .top)
         .foregroundStyle(Color.ink)
         .tint(Color.primaryButton)
         .background(Color.shell.ignoresSafeArea())
         .gridArea("workspace", inset: 0)
-        .disabled(task != nil)
-        .accessibilityHidden(task != nil)
+        .background {
+            Button("搜索页面") { if space != nil { openPageSearch() } }
+                .keyboardShortcut("k", modifiers: .command).hidden().accessibilityHidden(true)
+        }
+        .interactionBlocked(task != nil)
         .overlay {
             if let task, let board = node?.board, let node, let space {
                 GeometryReader { geo in
                     ZStack {
-                        Color.black.opacity(0.22).contentShape(Rectangle())
-                            .onTapGesture { showTask(nil) }.accessibilityHidden(true)
+                        OverlayBackdrop(dimmed: true) { showTask(nil) }
                         TaskPage(board: board, id: task, change: { edit in editBoard(node, in: space, edit) }, showTask: showTask, requestedField: requestedTaskField)
                             .frame(width: min(720, geo.size.width - 64), height: min(600, geo.size.height - 88))
                             .background(Color.page, in: RoundedRectangle(cornerRadius: Corners.panel))
@@ -136,36 +147,33 @@ struct ContentView: View {
                             .onExitCommand { showTask(nil) }
                     }
                 }
+                .background {
+                    Button("关闭任务详情") { showTask(nil) }
+                        .keyboardShortcut(.cancelAction).hidden().accessibilityHidden(true)
+                }
                 .ignoresSafeArea(.container, edges: .top)
                 .transition(reduceMotion ? .identity : .opacity)
             }
         }
+        .background(PageTabKeys(perform: handleTabKey))
         .actionMenuOverlay()
-        .disabled(showingDialog)
-        .allowsHitTesting(!showingDialog)
-        .accessibilityHidden(showingDialog)
+        .interactionBlocked(showingDialog)
         .overlay { workspaceDialog(space) }
         .onAppear {
             if snapshot("space-edit") { editingSpace = space }
             if snapshot("space-create") { createWorkspace() }
             if snapshot("search") { openPageSearch() }
+            if let space, let node {
+                if snapshot("page-delete") { askToDelete(node, in: space) }
+                if snapshot("column-delete"), let column = node.board?.columns.first { askToDelete(.column(column.id), from: node, in: space) }
+                if snapshot("card-delete"), let card = node.board?.columns.first?.cards.first { askToDelete(.card(card.id), from: node, in: space) }
+            }
             if snapshot("embed-insert") { embedRequest = EmbedRequest(kind: .image) }
             if snapshot("editor-collapsed") { sidebar = false }
             if snapshot("detail") || snapshot("property-date") { selectedTask = node?.board?.columns.first?.cards.first?.id }
             if snapshot("markdown-source") || snapshot("markdown-preview") { markdownEditor = node?.id }
         }
         .onChange(of: node?.id) { _, _ in resetPageOverlays() }
-        .background {
-            if task != nil {
-                Button("关闭任务详情") { showTask(nil) }
-                    .keyboardShortcut(.cancelAction).hidden().accessibilityHidden(true)
-            }
-        }
-        .background {
-            Button("搜索页面") { if space != nil { openPageSearch() } }
-                .disabled(task != nil || showingDialog)
-                .keyboardShortcut("k", modifiers: .command).hidden().accessibilityHidden(true)
-        }
         .onChange(of: embedRequest?.id) { _, id in if id == nil { finishEmbed() } }
         .alert("本地数据", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("好") { store.error = nil }
@@ -186,6 +194,9 @@ struct ContentView: View {
                 EmbedEditor(kind: request.kind, original: request.original, assets: store.attachments,
                             close: { embedRequest = nil }) { pendingEmbed = $0 }
             }
+        } else if let request = deleteRequest {
+            DeleteConfirmation(kind: request.kind, title: request.title, consequence: request.consequence,
+                               close: { deleteRequest = nil }) { delete(request) }
         } else if let request = prompt {
             DismissiblePanel(close: { prompt = nil }) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -459,7 +470,7 @@ struct ContentView: View {
                                 Button { activateSpace(space.id) } label: {
                                     Circle().fill(active ? Color.ink.opacity(0.68) : Color.sub.opacity(0.32))
                                         .frame(width: 5, height: 5).frame(width: 16, height: 28).contentShape(Rectangle()) // grid: ok compact pagination dot
-                                }.buttonStyle(.plain).pointingCursor().help(space.title).accessibilityLabel(space.title)
+                                }.buttonStyle(QuietButton(hoverFill: .clear)).help(space.title).accessibilityLabel(space.title)
                                     .accessibilityAddTraits(active ? .isSelected : [])
                                     .focused($focusedSpace, equals: space.id)
                                     .onKeyPress(.leftArrow) { focusAdjacent(space.id, by: -1, among: spaces) }
@@ -565,7 +576,7 @@ struct ContentView: View {
                 Button { toggleFolder(space, node.id) } label: {
                     Image(systemName: space.expanded.contains(node.id) ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold)).frame(width: 16, height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain).pointingCursor().foregroundStyle(Color.sub).accessibilityLabel("展开或收起\(node.title)")
+                }.buttonStyle(QuietButton(hoverFill: .clear)).foregroundStyle(Color.sub).accessibilityLabel("展开或收起\(node.title)")
             } else { Color.clear.frame(width: 16, height: 24) }
             Button {
                 if node.kind == .folder { toggleFolder(space, node.id) }
@@ -577,7 +588,7 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                 }.font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .frame(minHeight: 28).contentShape(Rectangle())
-            }.buttonStyle(.plain).pointingCursor().accessibilityAddTraits(selected ? .isSelected : [])
+            }.buttonStyle(QuietButton(hoverFill: .clear)).accessibilityAddTraits(selected ? .isSelected : [])
             if interactive, node.kind == .folder {
                 addMenu(space, node.id, label: "在\(node.title)中新建")
                     .opacity(selected || hoveredRow == node.id ? 1 : 0.55)
@@ -606,21 +617,18 @@ struct ContentView: View {
                         Color.clear.preference(key: SidebarRowFrames.self, value: [node.id: geo.frame(in: .named("sidebar-tree"))])
                     }
                 }
-                .contextMenu {
-                    if node.kind == .folder { nodeActions(space, node.id); Divider() }
-                    Button("重命名") { renameNode(space, node) }
-                    Menu("移入") {
-                        Button("工作区根目录") { move(node.id, space: space, parent: nil, before: nil) }
-                        ForEach(space.nodes.filter { $0.kind == .folder && !space.path(to: $0.id).contains(where: { $0.id == node.id }) }) { folder in
-                            Button(space.path(to: folder.id).map(\.title).joined(separator: " / ")) {
-                                move(node.id, space: space, parent: folder.id, before: nil)
-                            }
+                .contextActions(available: spaceSlide == nil && treeDrag == nil) { close in
+                    ActionMenu(width: 176) {
+                        if node.kind == .folder {
+                            createRows(space, node.id, close: close)
+                            ActionMenuDivider()
                         }
-                    }
-                    let siblings = space.nodes.filter { $0.parent == node.parent }
-                    if let i = siblings.firstIndex(where: { $0.id == node.id }) {
-                        Button("上移") { move(node.id, space: space, parent: node.parent, before: siblings[i - 1].id) }.disabled(i == 0)
-                        Button("下移") { move(node.id, space: space, parent: node.parent, before: i + 2 < siblings.count ? siblings[i + 2].id : nil) }.disabled(i + 1 == siblings.count)
+                        Button { close(); renameNode(space, node) } label: {
+                            ActionMenuRow(title: "重命名", icon: "pencil")
+                        }.buttonStyle(QuietButton())
+                        Button { close(); askToDelete(node, in: space) } label: {
+                            ActionMenuRow(title: "删除\(node.kind.label)", icon: "trash", destructive: true)
+                        }.buttonStyle(QuietButton())
                     }
                 }
         } else { row }
@@ -736,12 +744,6 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder private func nodeActions(_ space: Library.Space, _ parent: UUID?) -> some View {
-        ForEach(Library.Node.Kind.allCases, id: \.self) { kind in
-            Button { createNode(kind, in: space, parent: parent) } label: { Label("新建\(kind.label)", systemImage: kind.icon) }
-        }
-    }
-
     private func createNode(_ kind: Library.Node.Kind, in space: Library.Space, parent: UUID?, inNewTab: Bool = false) {
         func insert(_ title: String) {
             var node = Library.Node(title, kind: kind, parent: parent)
@@ -770,6 +772,41 @@ struct ContentView: View {
             store.change { $0.spaces.append(space); $0.active = space.id; return true }
         }
     }
+    private func askToDelete(_ node: Library.Node, in space: Library.Space) {
+        let ids = space.subtreeIDs(of: node.id)
+        guard !ids.isEmpty else { return }
+        let count = ids.count - 1
+        deleteRequest = DeleteRequest(kind: node.kind.label, title: node.title,
+                                      consequence: count > 0 ? "其中的 \(count) 项内容也会一并删除。" : nil) {
+            store.editSpace(space.id) { $0.removeNode(node.id) }
+        }
+    }
+
+    private func askToDelete(_ removal: BoardRemoval, from node: Library.Node, in space: Library.Space) {
+        guard let board = store.data.spaces.first(where: { $0.id == space.id })?.nodes.first(where: { $0.id == node.id })?.board else { return }
+        switch removal {
+        case .card(let id):
+            guard let location = board.location(of: id) else { return }
+            deleteRequest = DeleteRequest(kind: "任务", title: board.columns[location.column].cards[location.card].title) {
+                editBoard(node, in: space) { $0.removeCard(id) }
+            }
+        case .column(let id):
+            guard let column = board.columns.first(where: { $0.id == id }) else { return }
+            let count = column.cards.count
+            deleteRequest = DeleteRequest(kind: "列", title: column.title,
+                                          consequence: count > 0 ? "列内的 \(count) 项任务也会一并删除。" : nil) {
+                editBoard(node, in: space) { $0.removeColumn(id) }
+            }
+        }
+    }
+
+    private func delete(_ request: DeleteRequest) {
+        withAnimation(reduceMotion ? nil : Motion.settle) {
+            if request.remove() { hoveredRow = nil }
+            deleteRequest = nil
+        }
+    }
+
     private func renameNode(_ space: Library.Space, _ node: Library.Node) {
         ask("重命名\(node.kind.label)", node.title) { title in
             store.editNode(node.id, in: space.id) { $0.title = title; return true }

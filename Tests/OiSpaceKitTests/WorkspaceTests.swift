@@ -36,7 +36,7 @@ import Testing
     #expect(restored?.spaces[0].path(to: note.id).map(\.id) == [folder.id, nested.id, note.id])
 }
 
-@Test func cardDropPreservesFieldsAndDeletingAListRequiresMigration() throws {
+@Test func cardDropPreservesFieldsAndDeletingAColumnOnlyDeletesItsCards() throws {
     var workspace = Library.example()
     let index = try #require(workspace.nodes.firstIndex { $0.kind == .board })
     var board = try #require(workspace.nodes[index].board)
@@ -47,16 +47,34 @@ import Testing
     #expect(board.columns[1].cards.map(\.id) == [right.cards[0].id, a.id, right.cards[1].id])
     #expect(board.columns[1].cards[1].values[progress.id] == .progress(35))
     board.columns[1].cards[1].values[progress.id] = .progress(72)
-    let cannotDelete = board.removeColumn(left.id, migratingTo: nil)
-    #expect(!cannotDelete)
-    let deleted = board.removeColumn(left.id, migratingTo: right.id)
+    let otherColumns = Array(board.columns.dropFirst())
+    let deleted = board.removeColumn(left.id)
     #expect(deleted)
-    #expect(board.columns[0].cards.map(\.id) == [right.cards[0].id, a.id, right.cards[1].id] + left.cards.dropFirst().map(\.id))
+    #expect(board.columns == otherColumns)
+    #expect(left.cards.dropFirst().allSatisfy { board.location(of: $0.id) == nil })
+    let deletedAgain = board.removeColumn(left.id)
+    #expect(!deletedAgain)
     workspace.nodes[index].board = board
     var library = Library(); library.spaces = [workspace]; library.active = workspace.id
     let reloaded = try JSONDecoder().decode(Library.self, from: JSONEncoder().encode(library))
     #expect(reloaded == library)
     #expect(reloaded.spaces[0].nodes[index].board?.columns[0].cards[1].values[progress.id] == .progress(72))
+}
+
+@Test func removingATaskKeepsNeighborsAndDeletingTheLastColumnDoesNotRequireATarget() throws {
+    var board = Board()
+    var column = Board.Column("待办")
+    let first = Board.Card("保留"), removed = Board.Card("删除"), last = Board.Card("保留顺序")
+    column.cards = [first, removed, last]
+    board.columns = [column]
+    let deleted = board.removeCard(removed.id)
+    let deletedAgain = board.removeCard(removed.id)
+    #expect(deleted && !deletedAgain)
+    let reloaded = try JSONDecoder().decode(Board.self, from: JSONEncoder().encode(board))
+    #expect(reloaded.columns[0].cards == [first, last])
+    let deletedColumn = board.removeColumn(column.id)
+    #expect(deletedColumn)
+    #expect(board.columns.isEmpty && board.location(of: first.id) == nil)
 }
 
 @Test func blockMoveKeepsIdentityAndCodeOptions() throws {
@@ -351,4 +369,31 @@ import Testing
     var legacy = try JSONDecoder().decode(Library.Space.self, from: JSONSerialization.data(withJSONObject: saved))
     legacy.removeFolderVisits()
     #expect(legacy.tabs.isEmpty && legacy.selection == nil && legacy.expanded.contains(folder.id))
+}
+
+@Test func deletingFolderClearsLiveAndClosedVisitsWithoutAffectingOtherPages() throws {
+    var space = Library.Space("项目")
+    let folder = Library.Node("归档", kind: .folder)
+    let deep = Library.Node("子目录", kind: .folder, parent: folder.id)
+    let note = Library.Node("文档", kind: .document, parent: deep.id)
+    let board = Library.Node("看板", kind: .board, parent: folder.id)
+    let remaining = Library.Node("保留", kind: .document)
+    space.nodes = [folder, deep, note, board, remaining]
+    space.openTab(to: board.id)
+    space.closeTab(try #require(space.activeTab))
+    space.openTab(to: remaining.id)
+    space.navigate(to: note.id)
+    space.openTab(to: board.id)
+    #expect(space.subtreeIDs(of: folder.id) == [folder.id, deep.id, note.id, board.id])
+    let removed = space.removeNode(folder.id)
+    #expect(removed)
+    #expect(space.nodes.map(\.id) == [remaining.id])
+    #expect(space.tabs.map(\.page) == [remaining.id])
+    #expect(space.selection == remaining.id && space.expanded.isEmpty)
+    let backwards = space.travel(-1), forwards = space.travel(1), reopened = space.reopenTab()
+    #expect(!backwards && !forwards && !reopened)
+    let data = try JSONEncoder().encode(space)
+    #expect(try JSONDecoder().decode(Library.Space.self, from: data) == space)
+    let removedLast = space.removeNode(remaining.id)
+    #expect(removedLast && space.tabs.isEmpty && space.selection == nil)
 }

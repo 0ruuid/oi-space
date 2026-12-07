@@ -1,10 +1,15 @@
 import SwiftUI
 import OiSpaceKit
 
+enum BoardRemoval {
+    case card(UUID), column(UUID)
+}
+
 struct BoardPage: View {
     let board: Board
     let title: String
     let change: ((inout Board) -> Bool) -> Bool
+    let requestDelete: (BoardRemoval) -> Void
     let rename: (String) -> Bool
     let onCreatedField: (Board.Field) -> Void
     @Binding var selection: UUID?
@@ -12,6 +17,7 @@ struct BoardPage: View {
     @State private var adding: UUID?
     @State private var draft = ""
     @State private var fieldSheet: PropertySheet?
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hoveredCard: UUID?
     @State private var searching = false
     @State private var query = ""
@@ -19,7 +25,6 @@ struct BoardPage: View {
     @FocusState private var searchFocused: Bool
     @State private var columnPanel: ColumnPanel?
     @State private var columnName = ""
-    @State private var migration: UUID?
     @State private var frames: [UUID: CGRect] = [:]
     @State private var drag: CardDrag?
     @State private var lastScroll: Date = .distantPast
@@ -36,17 +41,17 @@ struct BoardPage: View {
     private struct Target: Equatable { var column: UUID; var before: UUID? }
     private enum PropertySheet: String, Identifiable { case list, create; var id: Self { self } }
     private enum ColumnPanel: Identifiable {
-        case add, rename(Board.Column), remove(Board.Column)
-        var id: String { switch self { case .add: "add"; case .rename: "rename"; case .remove: "remove" } }
+        case add, rename(Board.Column)
+        var id: String { switch self { case .add: "add"; case .rename: "rename" } }
     }
     private struct Frames: PreferenceKey {
         static let defaultValue: [UUID: CGRect] = [:]
         static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) { value.merge(nextValue(), uniquingKeysWith: { _, new in new }) }
     }
 
-    init(board: Board, title: String, selection: Binding<UUID?>, change: @escaping ((inout Board) -> Bool) -> Bool, rename: @escaping (String) -> Bool, onCreatedField: @escaping (Board.Field) -> Void) {
+    init(board: Board, title: String, selection: Binding<UUID?>, change: @escaping ((inout Board) -> Bool) -> Bool, requestDelete: @escaping (BoardRemoval) -> Void, rename: @escaping (String) -> Bool, onCreatedField: @escaping (Board.Field) -> Void) {
         self.onCreatedField = onCreatedField
-        self.board = board; self.title = title; self.change = change; self.rename = rename
+        self.board = board; self.title = title; self.change = change; self.requestDelete = requestDelete; self.rename = rename
         _selection = selection
         let env = ProcessInfo.processInfo.environment
         if env["APP_SNAPSHOT"] != nil {
@@ -57,6 +62,9 @@ struct BoardPage: View {
 
     var body: some View {
         boardBody()
+            .onChange(of: isEnabled) { _, enabled in
+                if !enabled { searchFocused = false; addingFocus = false; focusedCard = nil; hoveredCard = nil }
+            }
             .sheet(item: $columnPanel) { renderColumnPanel($0).focusEffectDisabled().background(NativeFocusAppearance()) }
             .sheet(item: $fieldSheet) { mode in
                 BoardProperties(fields: board.fields, creating: mode == .create, change: change, close: { fieldSheet = nil }, onCreated: onCreatedField)
@@ -244,8 +252,8 @@ struct BoardPage: View {
                             ActionMenuRow(title: "向右移动", icon: "arrow.right")
                         }.buttonStyle(QuietButton()).disabled(index + 1 == board.columns.count)
                         ActionMenuDivider()
-                        Button { close(); migration = nil; columnPanel = .remove(column) } label: {
-                            ActionMenuRow(title: "删除列…", icon: "trash", destructive: true)
+                        Button { close(); requestDelete(.column(column.id)) } label: {
+                            ActionMenuRow(title: "删除列", icon: "trash", destructive: true)
                         }.buttonStyle(QuietButton())
                     }
                 }
@@ -273,13 +281,16 @@ struct BoardPage: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { showTask(card.id) }
-                        .contextMenu {
-                            Button("打开任务") { showTask(card.id) }
-                            Menu("移动到列") {
-                                ForEach(board.columns.filter { $0.id != column.id }) { target in
-                                    Button(target.title) { _ = change { $0.move(card.id, to: target.id, before: nil) } }
-                                }
-                            }.disabled(board.columns.count < 2)
+                        .contextActions(available: drag == nil) { dismiss in
+                            ActionMenu(width: 184) {
+                                Button { dismiss(); showTask(card.id) } label: {
+                                    ActionMenuRow(title: "打开任务", icon: "arrow.up.right.square")
+                                }.buttonStyle(QuietButton())
+                                ActionMenuDivider()
+                                Button { dismiss(); requestDelete(.card(card.id)) } label: {
+                                    ActionMenuRow(title: "删除任务", icon: "trash", destructive: true)
+                                }.buttonStyle(QuietButton())
+                            }
                         }
                         .background(frameReader(card.id))
                     }
@@ -397,33 +408,15 @@ struct BoardPage: View {
 
     @ViewBuilder private func renderColumnPanel(_ panel: ColumnPanel) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            switch panel {
-            case .add, .rename:
-                Text(panel.id == "add" ? "新建列" : "重命名列").font(.title3.bold())
-                HStack(spacing: 8) {
-                    TextField("列名称", text: $columnName).textFieldStyle(.plain).padding(8)
-                        .background(Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
-                        .focused($columnFocus).onAppear { columnFocus = true }.onSubmit { saveColumn(panel) }
-                    Button(panel.id == "add" ? "新建" : "保存") { saveColumn(panel) }
-                        .buttonStyle(QuietButton(hoverFill: .tintBlue)).foregroundStyle(Color.actionBlue)
-                        .keyboardShortcut(.defaultAction).disabled(clean(columnName).isEmpty)
-                    IconButton(icon: "xmark", label: "取消") { columnPanel = nil }.keyboardShortcut(.cancelAction)
-                }
-            case .remove(let column):
-                Text("删除「\(column.title)」").font(.title3.bold())
-                if !column.cards.isEmpty && board.columns.count == 1 { Text("请先新建目标列").foregroundStyle(Color.sub) }
-                else if !column.cards.isEmpty {
-                    Picker("迁移到", selection: $migration) {
-                        Text("请选择目标列").tag(UUID?.none)
-                        ForEach(board.columns.filter { $0.id != column.id }) { Text($0.title).tag(Optional($0.id)) }
-                    }
-                }
-                HStack {
-                    Spacer(); Button("取消") { columnPanel = nil }.keyboardShortcut(.cancelAction)
-                    Button(column.cards.isEmpty ? "删除列" : "迁移并删除", role: .destructive) {
-                        if change({ $0.removeColumn(column.id, migratingTo: migration) }) { columnPanel = nil }
-                    }.disabled(!column.cards.isEmpty && migration == nil)
-                }
+            Text(panel.id == "add" ? "新建列" : "重命名列").font(.title3.bold())
+            HStack(spacing: 8) {
+                TextField("列名称", text: $columnName).textFieldStyle(.plain).padding(8)
+                    .background(Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
+                    .focused($columnFocus).onAppear { columnFocus = true }.onSubmit { saveColumn(panel) }
+                Button(panel.id == "add" ? "新建" : "保存") { saveColumn(panel) }
+                    .buttonStyle(QuietButton(hoverFill: .tintBlue)).foregroundStyle(Color.actionBlue)
+                    .keyboardShortcut(.defaultAction).disabled(clean(columnName).isEmpty)
+                IconButton(icon: "xmark", label: "取消") { columnPanel = nil }.keyboardShortcut(.cancelAction)
             }
         }.padding(24).frame(width: 368)
     }
@@ -442,7 +435,6 @@ struct BoardPage: View {
             case .rename(let column):
                 guard let i = board.columns.firstIndex(where: { $0.id == column.id }) else { return false }
                 board.columns[i].title = value
-            case .remove: return false
             }
             return true
         }) { columnPanel = nil }
@@ -467,34 +459,52 @@ struct InlineValue: View {
     var invalidMessage = "无效数值"
     var focusOnRequest = false
     let commit: (String) -> Void
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.holdsMenuBackgroundAppearance) private var holdsAppearance
     @State private var draft = ""
     @FocusState private var focus: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TextField(placeholder, text: $draft, prompt: Text(placeholder).foregroundStyle(Color.placeholderInk))
-                .font(title ? .system(size: titleSize, weight: .bold) : .system(size: 13))
-                .tracking(title ? -0.6 : 0)
-                .textFieldStyle(.plain)
-                .padding(.horizontal, title ? 0 : 8).frame(minHeight: title ? 36 : 28)
-                .background(title ? Color.clear : focus ? Color.card : Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
-                .overlay {
-                    if !title && focus { RoundedRectangle(cornerRadius: Corners.control).strokeBorder(Color.sub.opacity(0.36)).allowsHitTesting(false) }
-                }
-                .accessibilityLabel(label ?? placeholder)
-                .focused($focus).onAppear { draft = value }
-                .onChange(of: focusOnRequest, initial: true) { _, pending in if pending { focus = true } }
-                .onChange(of: value) { _, v in if !focus { draft = v } }
-                .onSubmit {
-                    guard validate(draft) else { return }
-                    if draft != value { commit(draft) }; focus = false
-                }
-                .onChange(of: focus) { _, active in
-                    if !active, draft != value {
-                        if validate(draft) { commit(draft) } else { draft = value }
+            if holdsAppearance && !isEnabled {
+                HStack {
+                    Text(draft.isEmpty ? placeholder : draft)
+                        .foregroundStyle(draft.isEmpty ? Color.placeholderInk : Color.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                }.valueSurface(title: title, titleSize: titleSize, focused: false)
+            } else {
+                TextField(placeholder, text: $draft, prompt: Text(placeholder).foregroundStyle(Color.placeholderInk))
+                    .textFieldStyle(.plain)
+                    .valueSurface(title: title, titleSize: titleSize, focused: focus)
+                    .overlay {
+                        if !title && focus { RoundedRectangle(cornerRadius: Corners.control).strokeBorder(Color.sub.opacity(0.36)).allowsHitTesting(false) }
                     }
-                }
+                    .accessibilityLabel(label ?? placeholder)
+                    .focused($focus)
+                    .onChange(of: focusOnRequest) { _, pending in if pending && isEnabled { focus = true } }
+                    .onSubmit {
+                        guard validate(draft) else { return }
+                        if draft != value { commit(draft) }; focus = false
+                    }
+            }
             if !validate(draft) { Text(invalidMessage).font(.caption2).foregroundStyle(.red) }
         }
+        .onAppear { draft = value; if focusOnRequest && isEnabled { focus = true } }
+        .onChange(of: isEnabled) { _, enabled in if !enabled { focus = false } }
+        .onChange(of: value) { _, v in if !focus { draft = v } }
+        .onChange(of: focus) { _, active in
+            if !active, draft != value {
+                if validate(draft) { commit(draft) } else { draft = value }
+            }
+        }
+    }
+}
+
+private extension View {
+    func valueSurface(title: Bool, titleSize: CGFloat, focused: Bool) -> some View {
+        font(title ? .system(size: titleSize, weight: .bold) : .system(size: 13))
+            .tracking(title ? -0.6 : 0)
+            .padding(.horizontal, title ? 0 : 8).frame(minHeight: title ? 36 : 28)
+            .background(title ? Color.clear : focused ? Color.card : Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
     }
 }
 

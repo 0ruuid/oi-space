@@ -8,6 +8,9 @@ struct PageTabs: View {
     let close: (UUID) -> Void
     let move: (UUID, UUID, Bool) -> Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.contextMenusBlocked) private var contextMenusBlocked
+    @Environment(\.holdsMenuBackgroundAppearance) private var holdsAppearance
+    @Environment(\.contextMenuRouter) private var contextMenuRouter
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -16,9 +19,11 @@ struct PageTabs: View {
             TabLocation(id: tabs[$0].id, x: CGFloat($0) * TabMetrics.stride)
         }
         let width = max(0, CGFloat(tabs.count) * TabMetrics.stride - TabMetrics.spacing)
-        TabScroll(width: width, active: active,
+        TabScroll(width: width, active: active, interactive: isEnabled,
                   strip: PageTabStrip(space: space, select: select, close: close, move: move)
-                    .disabled(!isEnabled).focusEffectDisabled().environment(\.colorScheme, colorScheme))
+                    .disabled(!isEnabled).focusEffectDisabled().environment(\.colorScheme, colorScheme)
+                    .environment(\.holdsMenuBackgroundAppearance, holdsAppearance)
+                    .environment(\.contextMenuRouter, contextMenuRouter).environment(\.contextMenusBlocked, contextMenusBlocked))
     }
 }
 
@@ -38,6 +43,7 @@ private struct TabLocation: Equatable {
 private struct TabScroll<Strip: View>: NSViewRepresentable {
     let width: CGFloat
     let active: TabLocation?
+    let interactive: Bool
     let strip: Strip
 
     func makeNSView(context: Context) -> Scroll {
@@ -45,6 +51,7 @@ private struct TabScroll<Strip: View>: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: Scroll, context: Context) {
+        scroll.interactive = interactive
         scroll.update(strip: strip, width: width, active: active)
     }
 
@@ -53,6 +60,7 @@ private struct TabScroll<Strip: View>: NSViewRepresentable {
     }
 
     final class Scroll: NSScrollView {
+        var interactive = true
         private let host: NSHostingView<Strip>
         private var active: TabLocation?
 
@@ -90,7 +98,12 @@ private struct TabScroll<Strip: View>: NSViewRepresentable {
             if widthChanged { revealActiveTab() }
         }
 
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            interactive ? super.hitTest(point) : nil
+        }
+
         override func scrollWheel(with event: NSEvent) {
+            guard interactive else { return }
             guard event.scrollingDeltaX == 0, event.scrollingDeltaY != 0,
                   host.frame.width > contentView.bounds.width else {
                 super.scrollWheel(with: event)
@@ -146,14 +159,22 @@ private struct PageTabStrip: View {
                             })
                     .frame(width: TabMetrics.width)
                     .opacity(drag?.id == tab.id ? 0.5 : 1)
-                    .contextMenu {
-                        if index > 0 {
-                            Button("向左移动") { _ = move(tab.id, tabs[index - 1].id, false) }
+                    .contextActions(available: drag == nil) { dismiss in
+                        ActionMenu(width: 176) {
+                            if index > 0 {
+                                Button { dismiss(); _ = move(tab.id, tabs[index - 1].id, false) } label: {
+                                    ActionMenuRow(title: "向左移动", icon: "arrow.left")
+                                }.buttonStyle(QuietButton())
+                            }
+                            if index + 1 < tabs.count {
+                                Button { dismiss(); _ = move(tab.id, tabs[index + 1].id, true) } label: {
+                                    ActionMenuRow(title: "向右移动", icon: "arrow.right")
+                                }.buttonStyle(QuietButton())
+                            }
+                            Button { dismiss(); close(tab.id) } label: {
+                                ActionMenuRow(title: "关闭标签页", icon: "xmark")
+                            }.buttonStyle(QuietButton())
                         }
-                        if index + 1 < tabs.count {
-                            Button("向右移动") { _ = move(tab.id, tabs[index + 1].id, true) }
-                        }
-                        Button("关闭标签页") { close(tab.id) }
                     }
                     .id(tab.id)
             }
@@ -197,7 +218,7 @@ private struct PageTab<Reorder: Gesture>: View {
                 .font(.system(size: 12, weight: active ? .semibold : .regular))
                 .foregroundStyle(active || hovered ? Color.ink : Color.sub)
                 .padding(.leading, 8).frame(height: TabMetrics.height).contentShape(Rectangle())
-            }.buttonStyle(.plain).pointingCursor().help(title)
+            }.buttonStyle(QuietButton(hoverFill: .clear)).help(title)
                 .accessibilityLabel(title).accessibilityAddTraits(active ? .isSelected : [])
                 .simultaneousGesture(reorder)
             Button(action: close) {
@@ -217,11 +238,12 @@ private struct PageTab<Reorder: Gesture>: View {
 
 // Route tab shortcuts before the window's default ⌘W, including while editing a document.
 struct PageTabKeys: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
     let perform: (Action) -> Bool
     enum Action { case open, close, reopen, cycle(Int), select(Int) }
 
     func makeNSView(context: Context) -> Monitor { Monitor() }
-    func updateNSView(_ view: Monitor, context: Context) { view.perform = perform }
+    func updateNSView(_ view: Monitor, context: Context) { view.perform = isEnabled ? perform : nil }
 
     final class Monitor: NSView {
         var perform: ((Action) -> Bool)?

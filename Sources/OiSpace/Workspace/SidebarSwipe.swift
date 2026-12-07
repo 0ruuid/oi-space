@@ -2,12 +2,13 @@ import AppKit
 import SwiftUI
 
 struct SidebarSwipe: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
     let displacement: (CGFloat) -> Void
     let finished: (Int?) -> Void
     let disabled: () -> Bool
 
     func makeNSView(context: Context) -> Monitor { Monitor() }
-    func updateNSView(_ view: Monitor, context: Context) { view.input = self }
+    func updateNSView(_ view: Monitor, context: Context) { view.input = isEnabled ? self : nil }
 
     final class Monitor: NSView {
         var input: SidebarSwipe?

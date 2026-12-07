@@ -13,10 +13,9 @@ struct ParagraphEditor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = EditorScroll()
-        scroll.verticalScroller = EditorScroller()
-        scroll.hasVerticalScroller = true
+        // An invisible legacy scroller still reserves width and shifts the centered page.
+        scroll.hasVerticalScroller = false
         scroll.hasHorizontalScroller = false
-        scroll.scrollerStyle = .overlay
         scroll.borderType = .noBorder
         scroll.verticalScrollElasticity = .automatic
         scroll.drawsBackground = false
@@ -72,18 +71,9 @@ struct ParagraphEditor: NSViewRepresentable {
         guard let scroll = scroll as? EditorScroll else { return }
         scroll.updateTitle(title, rename: rename)
         scroll.editor?.attachmentURL = attachment; scroll.editor?.requestEmbed = requestEmbed
-        scroll.editor?.isInteractive = isEnabled
+        scroll.setInteractive(isEnabled)
         scroll.editor?.connect(blocks: blocks, save: save)
     }
-}
-
-private final class EditorScroller: NSScroller {
-    override class var isCompatibleWithOverlayScrollers: Bool { true }
-    override func draw(_ dirtyRect: NSRect) {}
-    override func drawKnob() {}
-    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func isAccessibilityElement() -> Bool { false }
 }
 
 private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
@@ -96,6 +86,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private var rename: (String) -> Bool = { _ in false }
     private var adjusting = false
     private var titleEditing = false
+    private var interactive = true
 
     private final class FlippedPage: NSView { override var isFlipped: Bool { true } }
 
@@ -117,6 +108,24 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         paper.addSubview(heading)
         paper.addSubview(editor)
         documentView = paper
+    }
+
+    func setInteractive(_ enabled: Bool) {
+        guard enabled != interactive else { return }
+        interactive = enabled
+        if !enabled, let window, let responder = window.firstResponder as? NSView,
+           responder.isDescendant(of: self) || responder === heading.currentEditor() {
+            window.makeFirstResponder(nil)
+        }
+        heading.isEditable = enabled
+        heading.isSelectable = enabled
+        editor?.isInteractive = enabled
+        window?.invalidateCursorRects(for: heading)
+        if !enabled, window?.isKeyWindow == true { NSCursor.arrow.set() }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        interactive ? super.hitTest(point) : nil
     }
 
     func updateTitle(_ title: String, rename: @escaping (String) -> Bool) {
@@ -146,19 +155,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     override func tile() {
         super.tile()
-        hideScroller()
         updateDocumentHeight()
-    }
-
-    override func reflectScrolledClipView(_ clip: NSClipView) {
-        super.reflectScrolledClipView(clip)
-        hideScroller()
-    }
-
-    private func hideScroller() {
-        // Keep the scroll axis active, but never present a thumb or accept clicks in its gutter.
-        verticalScroller?.isHidden = true
-        verticalScroller?.alphaValue = 0
     }
 
     func updateDocumentHeight() {
@@ -370,9 +367,17 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         addSubview(codeTools)
     }
 
+    private var hasEditorMenu: Bool { slashPanel != nil || formattingPanel != nil || blockMenu != nil }
+
+    override func resetCursorRects() {
+        if isInteractive { super.resetCursorRects() }
+    }
+
     override func cursorUpdate(with event: NSEvent) {
+        guard isInteractive else { return }
         let point = convert(event.locationInWindow, from: nil)
-        if isEmbedGutter(at: point) { NSCursor.arrow.set() }
+        if hasEditorMenu, blockMenu?.frame.contains(point) != true { NSCursor.arrow.set() }
+        else if isEmbedGutter(at: point) { NSCursor.arrow.set() }
         else if (!codeTools.isHidden && codeTools.frame.contains(point)) || blockMenu?.frame.contains(point) == true {
             NSCursor.pointingHand.set()
         } else { super.cursorUpdate(with: event) }
@@ -394,7 +399,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
-        gutterEvents = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel]) { [weak self] event in
+        gutterEvents = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel]) { [weak self] event in
             let captured = MainActor.assumeIsolated { self?.routeEditorMouse(event) == true }
             return captured ? nil : event
         }
@@ -402,7 +407,11 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     var isInteractive = true {
         didSet {
-            if oldValue && !isInteractive { closeMenu(); closeFormatting(); hideBlockControls() }
+            guard oldValue != isInteractive else { return }
+            isEditable = isInteractive
+            isSelectable = isInteractive
+            if !isInteractive { closeMenu(); closeFormatting(); hideBlockControls() }
+            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -424,9 +433,17 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             scroll.scrollWheel(with: event)
             return true
         }
-        if event.type == .leftMouseDown, let blockMenu {
-            if blockMenu.frame.contains(point) { return false }
-            closeBlockMenu()
+        if hasEditorMenu {
+            if blockMenu?.frame.contains(point) == true { return false }
+            if event.type == .mouseMoved, visibleRect.contains(point) {
+                NSCursor.arrow.set()
+                return true
+            }
+            if visibleRect.contains(point), event.type == .leftMouseDown || event.type == .rightMouseDown {
+                closeFormatting(); closeBlockMenu(); closeMenu(); positionGutter(at: nil)
+                // Secondary clicks can open the text context menu with the same gesture.
+                return event.type == .leftMouseDown && !event.modifierFlags.contains(.control)
+            }
         }
         if event.type == .mouseMoved {
             positionGutter(at: hoveredBlock(at: point))
@@ -468,6 +485,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        guard isInteractive else { return }
         if event.keyCode == 53, blockMenu != nil { closeBlockMenu(); return }
         if event.keyCode == 53, dragSource != nil { cancelBlockDrag(); return }
         keyStartedMarked = hasMarkedText()
@@ -886,6 +904,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         closeMenu()
         let panel = formattingPanel ?? makePanel(in: parent)
         formattingPanel = panel
+        positionGutter(at: nil)
         panel.appearance = effectiveAppearance
         panel.contentView = NSHostingView(rootView: SelectionFormatting { [weak self] style in self?.format(style) }.focusEffectDisabled())
         let anchor = firstRect(forCharacterRange: range, actualRange: nil)
@@ -964,6 +983,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         guard let parent = window, let queryRange else { return }
         closeFormatting()
         let panel = slashPanel ?? makePanel(in: parent)
+        if slashPanel == nil { positionGutter(at: nil) }
         slashPanel = panel
         panel.appearance = effectiveAppearance
         panel.contentView = NSHostingView(rootView: SlashMenu(entries: entries, current: menuIndex) { [weak self] kind in self?.choose(kind) }.focusEffectDisabled())
@@ -1153,6 +1173,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
     }
     override func mouseDown(with event: NSEvent) {
+        guard isInteractive else { return }
         closeFormatting(); closeBlockMenu()
         let point = convert(event.locationInWindow, from: nil)
         if !hasMarkedText(), let index = hoveredBlock(at: point), let lines = blockLines(index, start: start(of: index)) {
@@ -1177,7 +1198,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     private func hoveredBlock(at point: NSPoint) -> Int? {
-        guard visibleRect.contains(point) else { return nil }
+        guard isInteractive, !hasEditorMenu, visibleRect.contains(point) else { return nil }
         let row = row(at: point) ?? 0
         for i in [row + 1, row] where last.blocks.indices.contains(i) {
             guard let lines = blockLines(i, start: start(of: i)) else { continue }

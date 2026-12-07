@@ -82,13 +82,15 @@ public struct Board: Codable, Equatable, Sendable {
         return nil
     }
 
-    @discardableResult public mutating func removeColumn(_ id: UUID, migratingTo target: UUID?) -> Bool {
+    @discardableResult public mutating func removeCard(_ id: UUID) -> Bool {
+        guard let location = location(of: id) else { return false }
+        columns[location.column].cards.remove(at: location.card)
+        return true
+    }
+
+    /// Cards are owned by their column and are deleted with it.
+    @discardableResult public mutating func removeColumn(_ id: UUID) -> Bool {
         guard let index = columns.firstIndex(where: { $0.id == id }) else { return false }
-        if !columns[index].cards.isEmpty {
-            guard let target, target != id, let destination = columns.firstIndex(where: { $0.id == target }) else { return false }
-            let cards = columns[index].cards
-            columns[destination].cards.append(contentsOf: cards)
-        }
         columns.remove(at: index)
         return true
     }

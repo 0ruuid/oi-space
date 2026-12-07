@@ -69,11 +69,7 @@ struct ActionMenuButton<Label: View, Items: View>: View {
     var body: some View {
         Button { showing.toggle() } label: { label() }
             .buttonStyle(QuietButton(hoverFill: hoverFill)).accessibilityLabel(accessibilityTitle).help(accessibilityTitle)
-            .anchorPreference(key: OpenActionMenu.self, value: .bounds) { anchor in
-                guard showing else { return nil }
-                return OpenActionMenu.Item(id: identity, anchor: anchor, edge: edge, alignment: alignment,
-                                           face: AnyView(items { showing = false }), close: { showing = false })
-            }
+            .actionMenuAnchor(isPresented: $showing, id: identity, edge: edge, alignment: alignment, items: items)
             .onChange(of: openOnRequest, initial: true) { _, open in if open { showing = true } }
             .onChange(of: openRequest) { _, request in if request != nil { showing = true } }
             .onAppear { if previewOpen { showing = true } }
@@ -93,46 +89,128 @@ private enum OpenActionMenu: PreferenceKey {
     static func reduce(value: inout Item?, nextValue: () -> Item?) { value = nextValue() ?? value }
 }
 
+private enum ActionMenuPresented: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() || value }
+}
+
 extension View {
+    func actionMenuAnchor<Items: View>(isPresented: Binding<Bool>, id: UUID, edge: VerticalEdge = .bottom,
+                                       alignment: HorizontalAlignment = .leading,
+                                       @ViewBuilder items: @escaping (_ close: @escaping () -> Void) -> Items) -> some View {
+        preference(key: ActionMenuPresented.self, value: isPresented.wrappedValue)
+            .anchorPreference(key: OpenActionMenu.self, value: .bounds) { anchor in
+                guard isPresented.wrappedValue else { return nil }
+                let close = { isPresented.wrappedValue = false }
+                return OpenActionMenu.Item(id: id, anchor: anchor, edge: edge, alignment: alignment,
+                                           face: AnyView(items(close)), close: close)
+            }
+    }
+
     func actionMenuOverlay() -> some View {
-        overlayPreferenceValue(OpenActionMenu.self) { menu in
-            if let menu {
-                GeometryReader { geo in
-                    ActionMenuLayer(menu: menu, anchor: geo[menu.anchor], available: geo.size)
-                        .id(menu.id)
+        modifier(ActionMenuOverlay())
+    }
+}
+
+private struct ActionMenuOverlay: ViewModifier {
+    @State private var presented = false
+    @State private var router = ContextMenuRouter()
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content.interactionBlocked(presented || router.menu != nil, allowsContextSwitch: true)
+            .transformEnvironment(\.holdsMenuBackgroundAppearance) { $0 = $0 || presented || router.menu != nil }
+            .environment(\.contextMenuRouter, router)
+            .onPreferenceChange(ActionMenuPresented.self) { presented = $0 }
+            .background(ContextMenuMonitor(router: router))
+            .overlayPreferenceValue(OpenActionMenu.self) { menu in
+                if let menu {
+                    GeometryReader { geo in
+                        ActionMenuLayer(face: menu.face, placement: ActionMenuPlacement(
+                            anchor: geo[menu.anchor], edge: menu.edge, alignment: menu.alignment), close: menu.close, router: router)
+                            .id(menu.id)
+                    }
                 }
             }
-        }
+            .overlay {
+                if let context = router.menu {
+                    ActionMenuLayer(face: context.face, placement: ActionMenuPlacement(
+                        anchor: CGRect(origin: context.point, size: .zero), atPointer: true,
+                        edge: .bottom, alignment: .leading), close: router.dismiss, router: router, contextID: context.id)
+                        .id(context.id)
+                }
+            }
+            .onChange(of: isEnabled) { _, enabled in if !enabled { router.dismiss() } }
     }
 }
 
 private struct ActionMenuLayer: View {
-    let menu: OpenActionMenu.Item
-    let anchor: CGRect
-    let available: CGSize
-    @State private var size: CGSize = .zero
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let face: AnyView
+    let placement: ActionMenuPlacement
+    let close: () -> Void
+    let router: ContextMenuRouter
+    var contextID: UUID? = nil
 
     var body: some View {
-        let desiredX = menu.alignment == .leading ? anchor.minX : anchor.maxX - size.width
-        let below = anchor.maxY + 4
-        let above = anchor.minY - size.height - 4
-        let desiredY = menu.edge == .top || (below + size.height > available.height - 8 && above >= 8) ? above : below
-        let x = min(max(8, desiredX), max(8, available.width - size.width - 8))
-        let y = min(max(8, desiredY), max(8, available.height - size.height - 8))
-        ZStack(alignment: .topLeading) {
-            Color.clear.contentShape(Rectangle()).onTapGesture(perform: menu.close).accessibilityHidden(true)
-            menu.face.fixedSize()
-                .clipShape(RoundedRectangle(cornerRadius: Corners.popover))
-                .overlay(RoundedRectangle(cornerRadius: Corners.popover).strokeBorder(Color.menuBorder).allowsHitTesting(false))
-                .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
-                .opacity(size == .zero ? 0 : 1)
-                .animation(reduceMotion ? nil : Motion.hover, value: size == .zero)
-                .offset(x: x, y: y) // grid: ok popover tracks the source control and window edges
-                .accessibilityAddTraits(.isModal)
-                .onExitCommand(perform: menu.close)
-            Button("关闭菜单", action: menu.close).keyboardShortcut(.cancelAction).hidden().accessibilityHidden(true)
+        ZStack {
+            OverlayBackdrop(close: close)
+            placement {
+                face.fixedSize()
+                    .overlay {
+                        GeometryReader { geometry in
+                            ContextMenuFace(router: router, presentationID: contextID, close: close)
+                                .frame(width: geometry.size.width, height: geometry.size.height)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Corners.popover))
+                    .overlay(RoundedRectangle(cornerRadius: Corners.popover).strokeBorder(Color.menuBorder).allowsHitTesting(false))
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                    .accessibilityAddTraits(.isModal)
+                    .onExitCommand(perform: close)
+            }
+            Button("关闭菜单", action: close).keyboardShortcut(.cancelAction).hidden().accessibilityHidden(true)
         }
+    }
+}
+
+// Measure and position in the same layout pass, before the menu accepts clicks.
+private struct ActionMenuPlacement: Layout {
+    let anchor: CGRect
+    var atPointer = false
+    let edge: VerticalEdge
+    let alignment: HorizontalAlignment
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let menu = subviews.first else { return }
+        let size = menu.sizeThatFits(.unspecified)
+        let point = origin(menuSize: size, available: bounds.size)
+        menu.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), anchor: .topLeading, proposal: ProposedViewSize(size))
+    }
+
+    func origin(menuSize size: CGSize, available: CGSize) -> CGPoint {
+        let margin: CGFloat = 8
+        let gap: CGFloat = 4
+        let right = max(margin, available.width - size.width - margin)
+        let bottom = max(margin, available.height - size.height - margin)
+        let desiredX: CGFloat
+        let below: CGFloat
+        let above: CGFloat
+        if atPointer {
+            let x = anchor.minX
+            let y = anchor.minY
+            desiredX = x <= right ? x : x - size.width
+            below = y + gap
+            above = y - size.height - gap
+        } else {
+            desiredX = alignment == .leading ? anchor.minX : anchor.maxX - size.width
+            below = anchor.maxY + gap
+            above = anchor.minY - size.height - gap
+        }
+        let desiredY = edge == .top || (below > bottom && above >= margin) ? above : below
+        return CGPoint(x: min(max(margin, desiredX), right), y: min(max(margin, desiredY), bottom))
     }
 }

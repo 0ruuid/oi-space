@@ -3,7 +3,7 @@ import OiSpaceKit
 
 enum SnapshotFixture {
     static func library(page: String?, snapshots: Bool) -> Library {
-        let board = ["board", "detail", "property-date", "board-menu", "properties", "composer", "single-column", "empty-board", "overflow-board", "column-color"].contains(page ?? "")
+        let board = ["board", "column-delete", "card-delete", "detail", "property-date", "board-menu", "properties", "composer", "single-column", "empty-board", "overflow-board", "column-color"].contains(page ?? "")
         var example = Library.example()
         if board, let i = example.nodes.firstIndex(where: { $0.kind == .board }) {
             example.navigate(to: example.nodes[i].id)

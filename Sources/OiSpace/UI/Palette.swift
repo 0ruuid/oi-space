@@ -27,6 +27,7 @@ extension Color {
     static let ink = adaptive(0x252522, 0xECEBE8)
     static let sub = adaptive(0x6F6C67, 0xADA9A2)
     static let actionBlue = adaptive(0x2468AB, 0x8BBCF0)
+    static let destructiveButton = adaptive(0xA93432, 0xA63D39)
     static let primaryButton = adaptive(0x2468AB, 0x285F98)
     static let picked = adaptive(0xEBEAE7, 0x323230)
     static let tintBlue = adaptive(0xE7F1FA, 0x26384B)
@@ -73,12 +74,23 @@ enum Motion {
 
 extension View {
     func pointingCursor(_ enabled: Bool = true) -> some View {
-        onContinuousHover { phase in
+        modifier(PointingCursor(enabled: enabled))
+    }
+}
+
+private struct PointingCursor: ViewModifier {
+    let enabled: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content.onContinuousHover { phase in
             switch phase {
             case .active:
+                guard isEnabled else { return }
                 if enabled { NSCursor.pointingHand.set() }
                 else if NSCursor.current == .pointingHand { NSCursor.arrow.set() }
-            case .ended: if NSCursor.current == .pointingHand { NSCursor.arrow.set() }
+            case .ended:
+                if isEnabled, NSCursor.current == .pointingHand { NSCursor.arrow.set() }
             }
         }
     }
@@ -93,7 +105,7 @@ struct QuietButton: ButtonStyle {
         let hoverFill: Color
         let fill: Color
         @Environment(\.isEnabled) var isEnabled
-        @Environment(\.accessibilityReduceMotion) var reduceMotion
+        @Environment(\.holdsMenuBackgroundAppearance) var holdsAppearance
         @State var hover = false
         var body: some View {
             configuration.label
@@ -104,8 +116,7 @@ struct QuietButton: ButtonStyle {
                         RoundedRectangle(cornerRadius: Corners.control).fill(Color.ink.opacity(0.08)).allowsHitTesting(false)
                     }
                 }
-                .opacity(isEnabled ? 1 : 0.4)
-                .animation(reduceMotion ? nil : Motion.hover, value: hover)
+                .opacity(isEnabled || holdsAppearance ? 1 : 0.4)
                 .onHover { hover = $0 }
                 .pointingCursor(isEnabled)
         }

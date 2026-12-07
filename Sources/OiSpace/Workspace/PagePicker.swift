@@ -28,12 +28,9 @@ struct PagePicker: View {
         ActionMenu(width: 320) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Color.sub)
-                TextField("搜索或打开页面…", text: $query).textFieldStyle(.plain).font(.system(size: 13))
+                TextField("搜索或打开页面", text: $query).textFieldStyle(.plain).font(.system(size: 13))
                     .focused($focused)
-                    .task {
-                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                        focused = true
-                    }
+                    .task { focused = true }
                     .onChange(of: search) { _, _ in keyboard = nil; hovered = nil; collapsedMatches = [] }
                     .onSubmit {
                         let first = rows.first { $0.node.kind != .folder } ?? rows.first
