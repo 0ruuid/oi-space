@@ -4,12 +4,18 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -18,21 +24,24 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-
-      - name: Select Xcode and validate tag
+      - name: Validate release tag and select Xcode
         shell: bash
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo 'Release tags must use vMAJOR.MINOR.PATCH.' >&2
             exit 1
           fi
           echo 'DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer' >> "$GITHUB_ENV"
-          echo "OISPACE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "OISPACE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
           echo "OISPACE_APP_PATH=$RUNNER_TEMP/OiSpace.app" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
       - name: Run tests and layout lint
         run: |
@@ -54,8 +63,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* \
-            --verify-tag --title "OiSpace $GITHUB_REF_NAME" --latest --notes "$(cat <<'NOTES'
+          gh release create "$RELEASE_TAG" "$RUNNER_TEMP"/release/* \
+            --verify-tag --title "OiSpace $RELEASE_TAG" --latest --notes "$(cat <<'NOTES'
           ### 下载与安装
 
           下载 `macOS-universal.dmg`，打开后将 OiSpace 拖入「应用程序」文件夹。支持 macOS 15 或更高版本，适用于 Apple Silicon 和 Intel Mac。
