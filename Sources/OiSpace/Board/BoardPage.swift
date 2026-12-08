@@ -217,6 +217,7 @@ struct BoardPage: View {
     private func lane(_ column: Board.Column, index: Int, proxy: ScrollViewProxy, viewport: CGSize, width: CGFloat) -> some View {
         let colors = boardColumnColors(index, rgb: column.colorRGB)
         let cards = visibleCards(column)
+        let shape = RoundedRectangle(cornerRadius: Corners.panel)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 ActionMenuButton(accessibilityTitle: "列颜色：\(column.title)", alignment: .leading,
@@ -317,10 +318,10 @@ struct BoardPage: View {
             }
         }
         .padding(12).frame(width: width)
-        .background(colors.lane)
+        .background(colors.lane, in: shape)
         .overlay {
             if drag?.target?.column == column.id {
-                Rectangle().strokeBorder(Color.actionBlue.opacity(0.65)).allowsHitTesting(false)
+                shape.strokeBorder(Color.actionBlue.opacity(0.65)).allowsHitTesting(false)
             }
         }
         .background(frameReader(column.id))
