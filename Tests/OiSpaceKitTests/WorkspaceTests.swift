@@ -421,3 +421,27 @@ import Testing
     let legacy = Data(#"{"id":"00000000-0000-0000-0000-000000000001","kind":"document","title":"旧文档"}"#.utf8)
     #expect(try JSONDecoder().decode(Library.Node.self, from: legacy).icon == nil)
 }
+
+@Test func unifiedVideoEntrySelectsTheProviderAndKeepsDirectFiles() throws {
+    let sources: [(String, DocumentEmbed.Kind)] = [
+        ("https://www.bilibili.com/video/BV1B7411m7LV/?p=2", .bilibili),
+        ("https://youtu.be/M7lc1UVf-VE", .youtube),
+        ("https://www.youtube.com/shorts/M7lc1UVf-VE", .youtube),
+        ("https://example.com/assets/clip.mp4", .video)
+    ]
+    for (link, kind) in sources {
+        let url = try #require(DocumentEmbed.webURL(link))
+        let embed = try #require(DocumentEmbed.videoLink(url))
+        #expect(embed.kind == kind && embed.source == url)
+        #expect((embed.playerURL != nil) == (kind != .video))
+        #expect(try JSONDecoder().decode(DocumentEmbed.self, from: JSONEncoder().encode(embed)) == embed)
+    }
+    let unresolved = try #require(DocumentEmbed.webURL("https://b23.tv/example"))
+    #expect(DocumentEmbed.videoProvider(for: unresolved) == .bilibili)
+    #expect(DocumentEmbed.videoLink(unresolved) == nil)
+    let channel = try #require(DocumentEmbed.webURL("https://www.youtube.com/@channel"))
+    #expect(DocumentEmbed.videoLink(channel) == nil)
+    let lookalike = try #require(DocumentEmbed.webURL("https://bilibili.com.example.com/video/BV1B7411m7LV"))
+    #expect(DocumentEmbed.videoProvider(for: lookalike) == nil)
+    #expect(DocumentEmbed.videoLink(URL(fileURLWithPath: "/tmp/movie.mp4")) == nil)
+}

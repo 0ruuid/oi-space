@@ -27,8 +27,24 @@ public struct DocumentEmbed: Codable, Equatable, Sendable {
         return url
     }
 
+    /// Identify the provider without treating an invalid provider link as a direct video file.
+    public static func videoProvider(for url: URL) -> Kind? {
+        guard let host = url.host?.lowercased() else { return nil }
+        if ["youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"].contains(host) { return .youtube }
+        if host == "b23.tv" || host == "bilibili.com" || host.hasSuffix(".bilibili.com") { return .bilibili }
+        return nil
+    }
+
+    public static func videoLink(_ url: URL) -> Self? {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
+              url.user == nil, url.password == nil else { return nil }
+        let kind = videoProvider(for: url) ?? .video
+        let embed = Self(kind, source: url)
+        return kind == .video || embed.playerURL != nil ? embed : nil
+    }
+
     public var playerURL: URL? {
-        guard let source, let host = source.host?.lowercased(),
+        guard let source, Self.videoProvider(for: source) == kind, let host = source.host?.lowercased(),
               let parts = URLComponents(url: source, resolvingAgainstBaseURL: false) else { return nil }
         let path = source.path.split(separator: "/").map(String.init)
         let query = parts.queryItems ?? []
@@ -37,13 +53,12 @@ public struct DocumentEmbed: Codable, Equatable, Sendable {
         func valid(_ id: String) -> Bool { !id.isEmpty && id.unicodeScalars.allSatisfy { idCharacters.contains($0) } }
         switch kind {
         case .youtube:
-            guard ["youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"].contains(host) else { return nil }
             let id = host == "youtu.be" ? path.first : path.first == "watch" ? parameter("v")
                 : ["embed", "shorts", "live"].contains(path.first ?? "") ? path.dropFirst().first : nil
             guard let id, id.count == 11, valid(id) else { return nil }
             return URL(string: "https://www.youtube.com/embed/\(id)")
         case .bilibili:
-            guard host == "bilibili.com" || host.hasSuffix(".bilibili.com") else { return nil }
+            guard host != "b23.tv" else { return nil }
             var player = URLComponents(string: "https://player.bilibili.com/player.html")!
             if let id = parameter("bvid") ?? path.first(where: { $0.hasPrefix("BV") }), id.hasPrefix("BV"), valid(id), id.count == 12 {
                 player.queryItems = [URLQueryItem(name: "bvid", value: id)]

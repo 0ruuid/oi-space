@@ -171,6 +171,7 @@ struct ContentView: View {
                 if snapshot("card-delete"), let card = node.board?.columns.first?.cards.first { askToDelete(.card(card.id), from: node, in: space) }
             }
             if snapshot("embed-insert") { embedRequest = EmbedRequest(kind: .image) }
+            if snapshot("video-insert") { embedRequest = EmbedRequest(kind: .video) }
             if snapshot("editor-collapsed") { sidebar = false }
             if snapshot("detail") || snapshot("property-date") { selectedTask = node?.board?.columns.first?.cards.first?.id }
             if snapshot("markdown-source") || snapshot("markdown-preview") { markdownEditor = node?.id }

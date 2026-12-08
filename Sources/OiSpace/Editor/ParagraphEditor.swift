@@ -1556,7 +1556,7 @@ private struct BlockMenuEntry: Equatable {
     var embedKind: DocumentEmbed.Kind? = nil
     static let all = [Self(kind: .paragraph)] + (1...6).map { Self(kind: .heading, level: $0) }
         + Block.Kind.allCases.filter { $0 != .heading && $0 != .paragraph && $0 != .embed }.map { Self(kind: $0) }
-        + DocumentEmbed.Kind.allCases.map { Self(kind: .embed, embedKind: $0) }
+        + [DocumentEmbed.Kind.image, .video, .bookmark].map { Self(kind: .embed, embedKind: $0) }
     var label: String { embedKind?.label ?? level.map { "标题 \($0)" } ?? kind.label }
     var icon: String { embedKind?.icon ?? kind.icon }
     var shortcut: String {
@@ -1570,7 +1570,7 @@ private struct BlockMenuEntry: Equatable {
         guard !query.isEmpty else { return true }
         if let embedKind {
             return label.lowercased().contains(query) || embedKind.rawValue.contains(query)
-                || (embedKind == .bilibili && ("b站".contains(query) || "bilibili".contains(query)))
+                || (embedKind == .video && ["b站", "哔哩哔哩", "bilibili", "youtube"].contains { $0.contains(query) })
                 || (embedKind == .bookmark && ("embed".contains(query) || "链接".contains(query)))
         }
         if query.hasPrefix("#"), let level { return query == String(repeating: "#", count: level) }

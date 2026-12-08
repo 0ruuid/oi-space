@@ -15,6 +15,7 @@ extension DocumentEmbed.Kind {
     var icon: String {
         switch self { case .image: "photo"; case .video: "film"; case .bilibili: "play.tv"; case .youtube: "play.rectangle"; case .bookmark: "globe" }
     }
+    var editorKind: Self { self == .bilibili || self == .youtube ? .video : self }
     var fileType: UTType? { self == .image ? .image : self == .video ? .movie : nil }
 }
 
@@ -37,14 +38,14 @@ struct EmbedEditor: View {
     @State private var insertion: Task<Void, Never>?
 
     init(kind: DocumentEmbed.Kind, original: DocumentEmbed? = nil, assets: URL, close: @escaping () -> Void, onInsert: @escaping (DocumentEmbed) -> Void) {
-        self.kind = kind; self.assets = assets; self.onInsert = onInsert; self.close = close
+        self.kind = kind.editorKind; self.assets = assets; self.onInsert = onInsert; self.close = close
         _link = State(initialValue: original?.source?.absoluteString ?? "")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("嵌入\(kind.label)", systemImage: kind.icon).font(.title3.bold())
-            TextField("粘贴链接", text: $link).textFieldStyle(.plain).focused($focused).onSubmit(insertLink)
+            TextField(kind == .video ? "粘贴 B 站、YouTube 或视频文件链接" : "粘贴链接", text: $link).textFieldStyle(.plain).focused($focused).onSubmit(insertLink)
                 .sheetFieldSurface()
                 .accessibilityLabel("粘贴链接").disabled(working)
             if let error { Text(error).font(.caption).foregroundStyle(Color.red) }
@@ -70,8 +71,8 @@ struct EmbedEditor: View {
         guard let url = DocumentEmbed.webURL(link) else { error = "请输入有效的网页链接"; return }
         error = nil; working = true
         insertion = Task {
-            var embed = DocumentEmbed(kind, source: url)
-            if kind == .bilibili, url.host?.lowercased() == "b23.tv" {
+            var source = url
+            if kind == .video, url.host?.lowercased() == "b23.tv" {
                 do {
                     let config = URLSessionConfiguration.ephemeral
                     config.timeoutIntervalForRequest = 6; config.timeoutIntervalForResource = 8
@@ -79,11 +80,22 @@ struct EmbedEditor: View {
                     defer { session.finishTasksAndInvalidate() }
                     var request = URLRequest(url: url); request.httpMethod = "HEAD"
                     let (_, response) = try await session.data(for: request)
-                    embed.source = response.url
+                    guard let resolved = response.url, DocumentEmbed.videoProvider(for: resolved) == .bilibili else {
+                        if !Task.isCancelled { fail("短链接未指向 B 站视频，请粘贴视频页链接") }
+                        return
+                    }
+                    source = resolved
                 } catch { if !Task.isCancelled { fail("无法展开短链接，请粘贴哔哩哔哩视频页链接") }; return }
             }
-            if (kind == .youtube || kind == .bilibili), embed.playerURL == nil {
-                fail("请粘贴有效的\(kind.label)视频链接"); return
+            guard !Task.isCancelled else { return }
+            var embed = DocumentEmbed(kind, source: source)
+            if kind == .video {
+                guard let video = DocumentEmbed.videoLink(source) else {
+                    let provider = DocumentEmbed.videoProvider(for: source)
+                    fail(provider.map { "请粘贴有效的\($0.label)视频链接" } ?? "请输入有效的视频链接")
+                    return
+                }
+                embed = video
             }
             if kind == .bookmark {
                 let provider = LPMetadataProvider()
