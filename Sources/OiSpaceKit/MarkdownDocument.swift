@@ -89,6 +89,8 @@ public enum MarkdownDocument {
             case .todo: lines.append("- [\(block.checked ? "x" : " ")] " + text.replacingOccurrences(of: "\n", with: "\n  "))
             case .quote: lines.append(text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n"))
             case .divider: lines.append("---")
+            case .table:
+                if let table = block.table { lines.append(contentsOf: tableLines(table)) }
             case .embed:
                 if let embed = block.embed {
                     let title = (embed.title ?? embed.kind.rawValue).replacingOccurrences(of: "[", with: "\\[")
@@ -107,6 +109,44 @@ public enum MarkdownDocument {
             previous = block.kind
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func tableLines(_ table: DocumentTable) -> [String] {
+        guard !table.columns.isEmpty else { return [] }
+        func row(_ cells: [DocumentTable.Cell]) -> String {
+            "| " + table.columns.indices.map { i in cells.indices.contains(i) ? tableCell(cells[i]) : "" }.joined(separator: " | ") + " |"
+        }
+        let headings = row(table.headerRow ? table.rows.first?.cells ?? [] : [])
+        let rules = "| " + table.columns.map { column in
+            switch column.alignment { case .leading: "---"; case .center: ":---:"; case .trailing: "---:" }
+        }.joined(separator: " | ") + " |"
+        return [headings, rules] + table.rows.dropFirst(table.headerRow ? 1 : 0).map { row($0.cells) }
+    }
+
+    private static func tableCell(_ cell: DocumentTable.Cell) -> String {
+        let content = cell.text as NSString
+        var result = "", offset = 0
+        func append(_ text: String, bold: Bool = false, code: Bool = false, link: URL? = nil) {
+            let block = Block(text.components(separatedBy: .newlines).joined(separator: " "))
+            if code {
+                let fence = String(repeating: "`", count: (block.text.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0) + 1)
+                let escaped = block.text.replacingOccurrences(of: "|", with: "\\|")
+                let body = fence + " " + escaped + " " + fence
+                result += link.map { "[\(body)](<\($0.absoluteString)>)" } ?? body
+            } else {
+                var body = inline(block)
+                if bold, !body.isEmpty { body = "**" + body + "**" }
+                result += link.map { "[\(body)](<\($0.absoluteString)>)" } ?? body
+            }
+        }
+        for run in cell.runs where run.start >= 0 && run.start >= offset && run.start < content.length && run.length > 0 {
+            append(content.substring(with: NSRange(location: offset, length: run.start - offset)))
+            let length = min(run.length, content.length - run.start)
+            append(content.substring(with: NSRange(location: run.start, length: length)), bold: run.bold, code: run.code, link: run.link)
+            offset = run.start + length
+        }
+        if offset < content.length { append(content.substring(from: offset)) }
+        return result
     }
 
     private static func inline(_ block: Block) -> String {

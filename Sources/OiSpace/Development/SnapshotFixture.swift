@@ -62,6 +62,18 @@ enum SnapshotFixture {
             switch page {
             case "no-tabs":
                 if let tab = example.activeTab { example.closeTab(tab) }
+            case "document-table", "document-table-editing", "document-table-wide":
+                if let i = example.nodes.firstIndex(where: { $0.id == example.selection }) {
+                    var table = DocumentTable(rows: 4)
+                    _ = table.fill([["交付内容", "负责人", "进度"], ["首页校对", "林晓", "75%"],
+                                    ["素材归档", "陈可", "完成"], ["发布前检查", "李宁", "待确认"]], at: .init(row: 0, column: 0))
+                    table.style = .striped
+                    table.columns[2].alignment = .center
+                    table.rows[2].cells[2].color = 0x36A67B
+                    table.wide = page == "document-table-wide"
+                    if table.wide { table.columns[0].width = 320; table.columns[1].width = 280; table.columns[2].width = 264 }
+                    example.nodes[i].blocks = [Block("用这张表记录本次发布的交付进度。"), Block(table: table), Block("下次更新：周五。")]
+                }
             case "node-icon", "node-icons":
                 for i in example.nodes.indices {
                     switch example.nodes[i].kind {

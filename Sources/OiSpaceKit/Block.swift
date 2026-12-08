@@ -10,6 +10,7 @@ public struct Block: Codable, Identifiable, Equatable, Sendable {
     public var codeWrap: Bool? = nil
     public var headingLevel: Int? = nil
     public var embed: DocumentEmbed? = nil
+    public var table: DocumentTable? = nil
     public static let embedCharacter = "\u{FFFC}"
 
     public struct InlineStyle: Codable, Equatable, Sendable {
@@ -23,12 +24,18 @@ public struct Block: Codable, Identifiable, Equatable, Sendable {
     public enum Format: String, Codable, CaseIterable, Sendable { case bold, italic, underline, strike, inlineCode }
 
     public enum Kind: String, Codable, CaseIterable, Sendable {
-        case paragraph, heading, bullet, numbered, todo, quote, code, divider, embed
+        case paragraph, heading, bullet, numbered, todo, quote, code, divider, embed, table
+        public var isAtomic: Bool { self == .embed || self == .table }
     }
 
     public init(_ text: String = "", kind: Kind = .paragraph) {
         self.kind = kind
         self.text = text
+    }
+
+    public init(table: DocumentTable) {
+        self.init(Self.embedCharacter, kind: .table)
+        self.table = table
     }
 
     public init(embed: DocumentEmbed) {

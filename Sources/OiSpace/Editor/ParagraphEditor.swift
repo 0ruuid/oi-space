@@ -57,6 +57,11 @@ struct ParagraphEditor: NSViewRepresentable {
             }
         }
         scroll.tile()
+        let env = ProcessInfo.processInfo.environment
+        if env["APP_PAGE"] == "document-table-editing", env["APP_SNAPSHOT"]?.hasPrefix("/tmp/") == true,
+           env["APP_STORE"]?.hasPrefix("/tmp/") == true {
+            DispatchQueue.main.async { [weak editor] in editor?.focusFirstTableForSnapshot() }
+        }
         return scroll
     }
 
@@ -164,12 +169,16 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         adjusting = true
         defer { adjusting = false }
         let viewport = contentSize
-        let width = min(816, viewport.width)
-        let x = floor((viewport.width - width) / 2)
-        let titleWidth = max(1, width - 112)
+        let readingWidth = min(816, viewport.width)
+        let readingInset = floor((viewport.width - readingWidth) / 2)
+        let width = editor.hasWideTable ? viewport.width : readingWidth
+        let x = editor.hasWideTable ? 0 : readingInset
+        let textInset = readingInset - x + 52
+        if editor.textContainerInset.width != textInset { editor.textContainerInset.width = textInset }
+        let titleWidth = max(1, readingWidth - 112)
         let titleHeight = min(92, max(44, ceil(heading.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: titleWidth, height: 92)).height ?? 44)))
         let contentTop: CGFloat = 96 + titleHeight + 12
-        heading.frame = NSRect(x: x + 54, y: 96, width: titleWidth, height: titleHeight)
+        heading.frame = NSRect(x: readingInset + 54, y: 96, width: titleWidth, height: titleHeight)
         let lineWidth = max(1, width - 2 * editor.textContainerInset.width)
         let resized = container.containerSize.width != lineWidth
         if resized {
@@ -279,6 +288,68 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
     private var embeds: [UUID: HostedEmbed] = [:]
     private var embedReflowPending = false
+    private struct HostedTable {
+        let session: TableInteraction
+        let view: NSHostingView<AnyView>
+    }
+    private var tables: [UUID: HostedTable] = [:]
+    var hasWideTable: Bool { last.blocks.contains { $0.kind == .table && $0.table?.wide == true } }
+
+    private func hostTable(_ block: Block, table: DocumentTable, line: TextLine) {
+        if tables[block.id] == nil {
+            let id = block.id
+            let session = TableInteraction(table)
+            session.save = { [weak self] table, name in
+                guard let self, self.isInteractive, let i = self.last.blocks.firstIndex(where: { $0.id == id && $0.kind == .table }) else { return false }
+                var next = self.last
+                next.blocks[i].table = table
+                return self.apply(next, name: name)
+            }
+            session.exit = { [weak self] in self?.leaveTable(id) }
+            session.focusBlock = { [weak self] in self?.focusTableBlock(id) }
+            session.undo = { [weak self] redo in
+                if redo { self?.history.redo() } else { self?.history.undo() }
+            }
+            let view = NSHostingView(rootView: AnyView(DocumentTableView(session: session)))
+            view.sizingOptions = []; view.safeAreaRegions = []
+            addSubview(view)
+            tables[id] = HostedTable(session: session, view: view)
+        }
+        guard let hosted = tables[block.id] else { return }
+        hosted.session.sync(table)
+        let x = table.wide ? min(52, textContainerOrigin.x) : textContainerOrigin.x
+        let width = max(1, bounds.width - 2 * x)
+        let frame = NSRect(x: x, y: line.fragment.minY, width: width, height: DocumentTableView.height(table))
+        if hosted.view.frame != frame { hosted.view.frame = frame }
+    }
+
+    private var selectedTable: TableInteraction? {
+        guard !last.blocks.isEmpty else { return nil }
+        let i = BlockEdit.blockLocation(in: last.blocks, offset: selectedRange().location).index
+        let session = tables[last.blocks[i].id]?.session
+        return session?.selected != nil ? session : nil
+    }
+
+    private func focusTableBlock(_ id: UUID) {
+        guard let index = last.blocks.firstIndex(where: { $0.id == id }) else { return }
+        focusBody()
+        setSelectedRange(NSRange(location: start(of: index), length: 0))
+    }
+
+    private func leaveTable(_ id: UUID) {
+        guard let index = last.blocks.firstIndex(where: { $0.id == id }) else { return }
+        tables[id]?.session.clearSelection()
+        if last.blocks.indices.contains(index + 1), last.blocks[index + 1].kind == .paragraph {
+            focusBody()
+            setSelectedRange(NSRange(location: start(of: index + 1), length: 0))
+            revealCaretIfNeeded()
+        } else {
+            var next = last
+            next.blocks.insert(Block(), at: index + 1)
+            next.selected = NSRange(location: start(of: index) + 2, length: 0)
+            focusBody(); apply(next, name: "插入段落")
+        }
+    }
 
     private func embedWidth(_ kind: DocumentEmbed.Kind) -> CGFloat {
         let width = max(1, (textContainer?.containerSize.width ?? 600) - 8)
@@ -309,18 +380,24 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     func refreshEmbedLayout() {
-        guard last.blocks.contains(where: { $0.embed != nil }), !hasMarkedText() else { return }
+        guard last.blocks.contains(where: { $0.kind.isAtomic }), !hasMarkedText() else { return }
         paintStyles()
     }
 
     // TextKit reserves a line for the atomic block; views use the same layout and scroll with the text.
     func positionEmbeds() {
         var active = Set<UUID>()
+        var activeTables = Set<UUID>()
         var position = 0
         for block in last.blocks {
             defer { position += block.text.utf16.count + 1 }
-            guard let embed = block.embed, block.kind == .embed,
-                  let line = textLine(at: position, fallback: typeface(for: .paragraph)) else { continue }
+            guard block.kind.isAtomic, let line = textLine(at: position, fallback: typeface(for: .paragraph)) else { continue }
+            if block.kind == .table, let table = block.table {
+                activeTables.insert(block.id)
+                hostTable(block, table: table, line: line)
+                continue
+            }
+            guard let embed = block.embed else { continue }
             active.insert(block.id)
             if embeds[block.id]?.value != embed {
                 embeds[block.id]?.view.removeFromSuperview()
@@ -341,6 +418,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             if let view = embeds[block.id]?.view, view.frame != frame { view.frame = frame }
         }
         for id in Set(embeds.keys).subtracting(active) { embeds.removeValue(forKey: id)?.view.removeFromSuperview() }
+        for id in Set(tables.keys).subtracting(activeTables) { tables.removeValue(forKey: id)?.view.removeFromSuperview() }
     }
 
     private func editEmbed(_ id: UUID) {
@@ -376,6 +454,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     override func cursorUpdate(with event: NSEvent) {
         guard isInteractive else { return }
         let point = convert(event.locationInWindow, from: nil)
+        if !hasEditorMenu, tables.values.contains(where: { $0.view.frame.contains(point) }) { return }
         if hasEditorMenu, blockMenu?.frame.contains(point) != true { NSCursor.arrow.set() }
         else if isEmbedGutter(at: point) { NSCursor.arrow.set() }
         else if (!codeTools.isHidden && codeTools.frame.contains(point)) || blockMenu?.frame.contains(point) == true {
@@ -384,9 +463,9 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     private func isEmbedGutter(at point: NSPoint) -> Bool {
-        point.x < textContainerOrigin.x && visibleRect.contains(point) && embeds.values.contains {
-            ($0.view.frame.minY...$0.view.frame.maxY).contains(point.y)
-        }
+        point.x < textContainerOrigin.x && visibleRect.contains(point) &&
+            (embeds.values.contains { ($0.view.frame.minY...$0.view.frame.maxY).contains(point.y) } ||
+             tables.values.contains { ($0.view.frame.minY...$0.view.frame.maxY).contains(point.y) })
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -411,6 +490,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             isEditable = isInteractive
             isSelectable = isInteractive
             if !isInteractive { closeMenu(); closeFormatting(); hideBlockControls() }
+            for hosted in tables.values {
+                if !isInteractive { hosted.session.clearSelection() }
+                hosted.view.rootView = AnyView(DocumentTableView(session: hosted.session).disabled(!isInteractive).allowsHitTesting(isInteractive))
+            }
             window?.invalidateCursorRects(for: self)
         }
     }
@@ -424,6 +507,19 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
         guard event.window === window else { return false }
         let point = convert(event.locationInWindow, from: nil)
+        let hitTable = tables.values.first { $0.view.frame.contains(point) && visibleRect.contains(point) }
+        if event.type == .leftMouseDown {
+            for hosted in tables.values where hosted.session !== hitTable?.session { hosted.session.clearSelection() }
+        }
+        if hitTable != nil, !hasEditorMenu {
+            if event.type == .mouseMoved { positionGutter(at: hoveredBlock(at: point)) }
+            if event.type == .scrollWheel, let hitTable, hitTable.session.table.rows.count <= DocumentTableView.visibleRows,
+               abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX), let scroll = enclosingScrollView {
+                scroll.scrollWheel(with: event)
+                return true
+            }
+            return false
+        }
         if event.type == .scrollWheel {
             // WebKit has its own scrolling surface; wheel here should move the document instead.
             guard visibleRect.contains(point), embeds.values.contains(where: {
@@ -488,6 +584,20 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         guard isInteractive else { return }
         if event.keyCode == 53, blockMenu != nil { closeBlockMenu(); return }
         if event.keyCode == 53, dragSource != nil { cancelBlockDrag(); return }
+        if !hasMarkedText(), let table = selectedTable, let cell = table.selected {
+            switch event.keyCode {
+            case 53: table.exit(); return
+            case 36, 76: table.select(cell); return
+            case 48: table.move(event.modifierFlags.contains(.shift) ? -1 : 1); return
+            case 51, 117: table.updateCells("清空单元格") { $0.text = ""; $0.runs = [] }; return
+            case 123...126:
+                let horizontal = event.keyCode == 123 ? -1 : event.keyCode == 124 ? 1 : 0
+                let vertical = event.keyCode == 126 ? -1 : event.keyCode == 125 ? 1 : 0
+                table.select(.init(row: cell.row + vertical, column: cell.column + horizontal), extend: event.modifierFlags.contains(.shift), edit: false)
+                return
+            default: break
+            }
+        }
         keyStartedMarked = hasMarkedText()
         if !keyStartedMarked, slashPanel != nil {
             switch event.keyCode {
@@ -572,7 +682,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             apply(State(blocks: exit.blocks, selected: NSRange(location: exit.caret, length: 0)), name: "退出代码块")
             return true
         }
-        if block.kind == .embed, softReturn || selector == #selector(insertNewline(_:)) {
+        if block.kind.isAtomic, softReturn || selector == #selector(insertNewline(_:)) {
             var next = last
             next.blocks.insert(Block(), at: position.index + 1)
             next.selected = NSRange(location: start(of: position.index) + block.text.utf16.count + 1, length: 0)
@@ -615,8 +725,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             if block.text.isEmpty, block.kind == .code { setKind(.paragraph, at: position.index); return true }
             guard position.index > 0 else { return false }
             let a = last.blocks[position.index - 1].kind, b = last.blocks[position.index].kind
-            if a == .embed { return true }
-            if b == .embed { return true }
+            if a.isAtomic || b.isAtomic { return true }
             if a != b {
                 if b != .paragraph { setKind(.paragraph, at: position.index) }
                 return true
@@ -629,7 +738,16 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         return false
     }
 
+    override func copy(_ sender: Any?) {
+        if let table = selectedTable { table.copy(); return }
+        super.copy(sender)
+    }
+
     override func paste(_ sender: Any?) {
+        if let table = selectedTable, let text = NSPasteboard.general.string(forType: .string) {
+            _ = table.paste(DocumentTable.spreadsheetCells(text) ?? [[text]])
+            return
+        }
         let selection = selectedRange()
         if !hasMarkedText(), !last.blocks.isEmpty,
            let pasted = NSPasteboard.general.string(forType: .string) {
@@ -676,7 +794,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         var caret = selection
         if !text.isEmpty, range.length == 0 {
             let site = BlockEdit.blockLocation(in: last.blocks, offset: range.location)
-            if last.blocks.indices.contains(site.index), last.blocks[site.index].kind == .embed, site.offset == 1 {
+            if last.blocks.indices.contains(site.index), last.blocks[site.index].kind.isAtomic, site.offset == 1 {
                 caret.location += 1 // A paragraph separator follows the protected embed.
             }
         }
@@ -704,14 +822,15 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         apply(State(blocks: blocks, selected: caret), name: name)
     }
 
-    private func apply(_ next: State, name: String) {
+    @discardableResult private func apply(_ next: State, name: String) -> Bool {
         let previous = last
-        guard save(next.blocks) else { render(previous); return }
+        guard save(next.blocks) else { render(previous); return false }
         history.registerUndo(withTarget: self) { editor in
             MainActor.assumeIsolated { editor.apply(previous, name: name) }
         }
         history.setActionName(name)
         render(next, revealCaret: true)
+        return true
     }
 
     private func render(_ next: State, revealCaret: Bool = false) {
@@ -778,13 +897,13 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                 paragraph.paragraphSpacingBefore = 38
                 paragraph.firstLineHeadIndent = 20; paragraph.headIndent = 20; paragraph.tailIndent = -20
                 if block.codeWrap == false { paragraph.lineBreakMode = .byClipping }
-            case .embed:
+            case .embed, .table:
                 let kind = block.embed?.kind ?? .bookmark
-                let height = embedHeight(block, kind: kind)
+                let height = block.table.map(DocumentTableView.height) ?? embedHeight(block, kind: kind)
                 paragraph.minimumLineHeight = height
                 paragraph.maximumLineHeight = height
-                paragraph.paragraphSpacingBefore = 8
-                paragraph.paragraphSpacing = 12
+                paragraph.paragraphSpacingBefore = block.kind == .table ? 4 : 8
+                paragraph.paragraphSpacing = block.kind == .table ? 8 : 12
             case .divider:
                 paragraph.paragraphSpacing = 8
             case .paragraph:
@@ -797,7 +916,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             var attributes: [NSAttributedString.Key: Any] = [.font: face, .paragraphStyle: paragraph,
                 .foregroundColor: NSColor(block.kind == .todo && block.checked ? Color.sub : Color.ink)]
             if block.kind != .code { attributes[.kern] = -0.10 }
-            if block.kind == .embed { attributes[.foregroundColor] = NSColor.clear }
+            if block.kind.isAtomic { attributes[.foregroundColor] = NSColor.clear }
             if block.kind == .todo && block.checked { attributes[.strikethroughStyle] = 1 }
             if whole.length > 0, NSMaxRange(whole) <= storage.length {
                 storage.setAttributes(attributes, range: whole)
@@ -868,6 +987,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private func start(of index: Int) -> Int { last.blocks.prefix(index).reduce(0) { $0 + $1.text.utf16.count + 1 } }
 
     func focusBody() { _ = window?.makeFirstResponder(self) }
+
+    func focusFirstTableForSnapshot() { tables.values.first?.session.select(.init(row: 1, column: 0)) }
 
     func showMenuForSnapshot() {
         guard !last.blocks.isEmpty else { return }
@@ -950,6 +1071,22 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         guard let command = queryRange, !hasMarkedText() else { return }
         let index = BlockEdit.blockLocation(in: last.blocks, offset: command.location).index
         closeMenu()
+        if kind == .table {
+            var next = last
+            var block = Block(table: .init()); block.id = next.blocks[index].id
+            next.blocks[index] = block
+            if index + 1 == next.blocks.count || next.blocks[index + 1].kind != .paragraph {
+                next.blocks.insert(Block(), at: index + 1)
+            }
+            next.selected = NSRange(location: command.location, length: 0)
+            if apply(next, name: "插入表格") {
+                if let hosted = tables[block.id] {
+                    _ = hosted.view.scrollToVisible(NSRect(x: 0, y: 0, width: hosted.view.bounds.width, height: 100))
+                    hosted.session.select(.init(row: 0, column: 0))
+                }
+            }
+            return
+        }
         if let embedKind = entry.embedKind {
             let id = last.blocks[index].id
             requestEmbed?(embedKind, nil) { [weak self] embed in
@@ -1082,7 +1219,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private var caretOnEmbed: Bool {
         guard !last.blocks.isEmpty, selectedRange().length == 0, !hasMarkedText() else { return false }
         let position = BlockEdit.blockLocation(in: last.blocks, offset: selectedRange().location)
-        return last.blocks[position.index].kind == .embed
+        return last.blocks[position.index].kind.isAtomic
     }
 
     override var shouldDrawInsertionPoint: Bool { super.shouldDrawInsertionPoint && !caretOnEmbed }
@@ -1202,7 +1339,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let row = row(at: point) ?? 0
         for i in [row + 1, row] where last.blocks.indices.contains(i) {
             guard let lines = blockLines(i, start: start(of: i)) else { continue }
-            if last.blocks[i].kind == .embed, point.y >= lines.first.fragment.minY, point.y <= lines.first.fragment.maxY { return i }
+            if last.blocks[i].kind.isAtomic, point.y >= lines.first.fragment.minY, point.y <= lines.first.fragment.maxY { return i }
             let code = last.blocks[i].kind == .code
             let top = lines.first.rect.minY - (code ? 31 : 3)
             let bottom = lines.last.rect.maxY + (code ? 14 : 3)
@@ -1219,7 +1356,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private func gutterCenter(for index: Int, line: TextLine) -> CGFloat {
         switch last.blocks[index].kind {
         case .code: max(3, line.rect.minY - 31) + 14
-        case .embed: line.fragment.minY + 15
+        case .embed, .table: line.fragment.minY + 15
         default: line.center
         }
     }
@@ -1267,7 +1404,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             let width = min(max(bounds.width - textContainerOrigin.x * 2, 200), 560)
             let height = min(max(lines.last.rect.maxY - lines.first.rect.minY + 16, 36), 120)
             let block = last.blocks[source]
-            let title = block.embed.map { $0.title ?? $0.kind.label } ?? block.text.replacingOccurrences(of: "\u{2028}", with: "\n")
+            let title = block.table.map { "表格 · \($0.rows.count) 行 × \($0.columns.count) 列" } ?? block.embed.map { $0.title ?? $0.kind.label } ?? block.text.replacingOccurrences(of: "\u{2028}", with: "\n")
             let ghost = NSHostingView(rootView: BlockDragPreview(text: title, kind: last.blocks[source].kind))
             ghost.frame = NSRect(x: textContainerOrigin.x, y: lines.first.rect.minY - 8, width: width, height: height)
             dragPointerOffset = NSPoint(x: dragOrigin.x - ghost.frame.minX, y: dragOrigin.y - ghost.frame.minY)
@@ -1371,7 +1508,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let available = last.blocks.count
         let kind = last.blocks[index].kind
         let code = kind == .code
-        let convertsToText = kind != .paragraph && kind != .divider && kind != .embed
+        let convertsToText = kind != .paragraph && kind != .divider && !kind.isAtomic
         let wraps = last.blocks[index].codeWrap != false
         let asset = last.blocks[index].embed
         let external = asset?.source ?? asset?.file.flatMap(attachmentURL)

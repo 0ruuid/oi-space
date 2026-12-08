@@ -7,8 +7,8 @@ public enum BlockEdit {
         guard !blocks.isEmpty else { return [Block(input)] }
         let start = blockLocation(in: blocks, offset: range.location)
         let end = blockLocation(in: blocks, offset: NSMaxRange(range))
-        if blocks[start.index...end.index].contains(where: { $0.kind == .embed }) {
-            return replaceAcrossEmbeds(blocks, from: start, to: end, with: input)
+        if blocks[start.index...end.index].contains(where: { $0.kind.isAtomic }) {
+            return replaceAcrossAtomicBlocks(blocks, from: start, to: end, with: input)
         }
         let a = blocks[start.index].text as NSString, b = blocks[end.index].text as NSString
         let parts = input.components(separatedBy: "\n")
@@ -36,22 +36,22 @@ public enum BlockEdit {
         return updated
     }
 
-    private static func replaceAcrossEmbeds(_ blocks: [Block], from start: (index: Int, offset: Int),
+    private static func replaceAcrossAtomicBlocks(_ blocks: [Block], from start: (index: Int, offset: Int),
                                            to end: (index: Int, offset: Int), with input: String) -> [Block] {
         let first = blocks[start.index], last = blocks[end.index]
-        // A one-character embed is atomic. Preserve it only if the edit didn't consume its marker.
-        let left = first.kind == .embed && start.offset > 0 ? first : nil
-        let right = last.kind == .embed && end.offset == 0 ? last : nil
-        let prefix = first.kind == .embed ? "" : (first.text as NSString).substring(to: start.offset)
-        let suffix = last.kind == .embed ? "" : (last.text as NSString).substring(from: end.offset)
+        // A one-character hosted block is atomic. Preserve it only if the edit didn't consume its marker.
+        let left = first.kind.isAtomic && start.offset > 0 ? first : nil
+        let right = last.kind.isAtomic && end.offset == 0 ? last : nil
+        let prefix = first.kind.isAtomic ? "" : (first.text as NSString).substring(to: start.offset)
+        let suffix = last.kind.isAtomic ? "" : (last.text as NSString).substring(from: end.offset)
         let parts = (prefix + input + suffix).components(separatedBy: "\n")
         var replacement = parts.map { Block($0) }
-        if first.kind != .embed {
+        if !first.kind.isAtomic {
             replacement[0] = first
             replacement[0].text = parts[0]
             replacement[0].styles = sliceStyles(first, from: 0, to: start.offset, shiftedTo: 0)
         }
-        if last.kind != .embed, let i = replacement.indices.last {
+        if !last.kind.isAtomic, let i = replacement.indices.last {
             replacement[i].styles = (replacement[i].styles ?? []) + sliceStyles(last, from: end.offset,
                 to: last.text.utf16.count, shiftedTo: parts[i].utf16.count - suffix.utf16.count)
         }
