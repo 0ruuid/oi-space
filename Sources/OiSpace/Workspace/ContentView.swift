@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var offset: CGFloat = 0
     @State private var prompt: NamePrompt?
     @State private var deleteRequest: DeleteRequest?
+    @State private var editingNodeIcon: UUID?
     @State private var name = ""
     @State private var treeDrag: TreeDrag?
     @GestureState private var draggingTree = false
@@ -67,7 +68,7 @@ struct ContentView: View {
     }
 
     private var showingDialog: Bool {
-        showingSearch || embedRequest != nil || prompt != nil || deleteRequest != nil
+        showingSearch || embedRequest != nil || prompt != nil || deleteRequest != nil || editingNodeIcon != nil
     }
 
     var body: some View {
@@ -165,6 +166,7 @@ struct ContentView: View {
             if snapshot("search") { openPageSearch() }
             if let space, let node {
                 if snapshot("page-delete") { askToDelete(node, in: space) }
+                if snapshot("node-icon") { editingNodeIcon = node.id }
                 if snapshot("column-delete"), let column = node.board?.columns.first { askToDelete(.column(column.id), from: node, in: space) }
                 if snapshot("card-delete"), let card = node.board?.columns.first?.cards.first { askToDelete(.card(card.id), from: node, in: space) }
             }
@@ -187,6 +189,14 @@ struct ContentView: View {
             DismissiblePanel(close: { embedRequest = nil }) {
                 EmbedEditor(kind: request.kind, original: request.original, assets: store.attachments,
                             close: { embedRequest = nil }) { pendingEmbed = $0 }
+            }
+        } else if let space, let node = space.nodes.first(where: { $0.id == editingNodeIcon }) {
+            DismissiblePanel(close: { editingNodeIcon = nil }) {
+                NodeIconEditor(node: node) { icon in
+                    if store.editNode(node.id, in: space.id, { $0.icon = icon; return true }) {
+                        editingNodeIcon = nil
+                    }
+                }
             }
         } else if let request = deleteRequest {
             DeleteConfirmation(kind: request.kind, title: request.title, consequence: request.consequence,
@@ -276,6 +286,7 @@ struct ContentView: View {
                                 } label: { ActionMenuRow(title: "导出 Markdown", icon: "square.and.arrow.up") }.buttonStyle(QuietButton())
                             }
                             Button { close(); renameNode(space, node) } label: { ActionMenuRow(title: "重命名", icon: "pencil") }.buttonStyle(QuietButton())
+                            changeIconAction(node, close: close)
                         }
                     }
                 }
@@ -292,7 +303,7 @@ struct ContentView: View {
     }
 
     private func resetPageOverlays() {
-        selectedTask = nil; requestedTaskField = nil; markdownEditor = nil
+        selectedTask = nil; requestedTaskField = nil; markdownEditor = nil; editingNodeIcon = nil
     }
 
     private func select(_ id: UUID?, in space: Library.Space, inNewTab: Bool = false) {
@@ -355,8 +366,12 @@ struct ContentView: View {
                         Button {
                             if let space { closePageSearch(); select(item.id, in: space) }
                         } label: {
-                            HStack { Label(item.title, systemImage: item.kind.icon); Spacer(); Text(item.kind.label).foregroundStyle(Color.sub) }
-                                .padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+                            HStack(spacing: 8) {
+                                NodeIcon(node: item)
+                                Text(item.title)
+                                Spacer()
+                                Text(item.kind.label).foregroundStyle(Color.sub)
+                            }.padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
                         }.buttonStyle(QuietButton()).accessibilityLabel(item.title).accessibilityValue(item.kind.label)
                     }
                     if matches.isEmpty { Text("没有匹配的页面").foregroundStyle(Color.sub).padding(.horizontal, 8).frame(height: 32) }
@@ -553,7 +568,10 @@ struct ContentView: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if interactive { treeHeight = $0 } }
                     .overlay(alignment: .topLeading) {
                         if interactive, let drag = treeDrag, let node = space.nodes.first(where: { $0.id == drag.source }) {
-                            Label(node.title, systemImage: node.kind.icon).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                            HStack(spacing: 8) {
+                                NodeIcon(node: node)
+                                Text(node.title).lineLimit(1)
+                            }.font(.system(size: 13, weight: .medium))
                                 .padding(.horizontal, 8).frame(width: max(100, drag.frame.width - 20), height: 28, alignment: .leading)
                                 .background(Color.menuSurface, in: RoundedRectangle(cornerRadius: Corners.control))
                                 .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
@@ -578,17 +596,22 @@ struct ContentView: View {
                         .font(.system(size: 9, weight: .semibold)).frame(width: 16, height: 24).contentShape(Rectangle())
                 }.buttonStyle(QuietButton(hoverFill: .clear)).foregroundStyle(Color.sub).accessibilityLabel("展开或收起\(node.title)")
             } else { Color.clear.frame(width: 16, height: 24) }
-            Button {
-                if node.kind == .folder { toggleFolder(space, node.id) }
-                else { select(node.id, in: space) }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: node.kind.icon).frame(width: 16).foregroundStyle(Color.sub)
-                    Text(node.title).lineLimit(1)
-                    Spacer(minLength: 0)
-                }.font(.system(size: 13, weight: selected ? .semibold : .regular))
-                    .frame(minHeight: 28).contentShape(Rectangle())
-            }.buttonStyle(QuietButton(hoverFill: .clear)).accessibilityAddTraits(selected ? .isSelected : [])
+            HStack(spacing: 4) {
+                if interactive {
+                    Button { editingNodeIcon = node.id } label: {
+                        NodeIcon(node: node).frame(width: 20, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(QuietButton()).help("更换图标").accessibilityLabel("更换「\(node.title)」的图标")
+                } else {
+                    NodeIcon(node: node).frame(width: 20, height: 24)
+                }
+                Button {
+                    if node.kind == .folder { toggleFolder(space, node.id) }
+                    else { select(node.id, in: space) }
+                } label: {
+                    Text(node.title).lineLimit(1).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(QuietButton(hoverFill: .clear)).accessibilityAddTraits(selected ? .isSelected : [])
+            }
             if interactive, node.kind == .folder {
                 addMenu(space, node.id, label: "在\(node.title)中新建")
                     .opacity(selected || hoveredRow == node.id ? 1 : 0.55)
@@ -626,12 +649,19 @@ struct ContentView: View {
                         Button { close(); renameNode(space, node) } label: {
                             ActionMenuRow(title: "重命名", icon: "pencil")
                         }.buttonStyle(QuietButton())
+                        changeIconAction(node, close: close)
                         Button { close(); askToDelete(node, in: space) } label: {
                             ActionMenuRow(title: "删除\(node.kind.label)", icon: "trash", destructive: true)
                         }.buttonStyle(QuietButton())
                     }
                 }
         } else { row }
+    }
+
+    private func changeIconAction(_ node: Library.Node, close: @escaping () -> Void) -> some View {
+        Button { close(); editingNodeIcon = node.id } label: {
+            ActionMenuRow(title: "更换图标", icon: "face.smiling")
+        }.buttonStyle(QuietButton())
     }
 
     private func drop(at point: CGPoint, source: UUID, in space: Library.Space) -> SidebarTreeDrop? {

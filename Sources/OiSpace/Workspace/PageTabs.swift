@@ -148,7 +148,7 @@ private struct PageTabStrip: View {
         return HStack(spacing: TabMetrics.spacing) {
             ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
                 let node = space.nodes.first { $0.id == tab.page }
-                PageTab(title: node?.title ?? space.title, icon: node?.kind.icon ?? "square.stack",
+                PageTab(title: node?.title ?? space.title, node: node,
                         active: tab.id == space.activeTab, select: { select(tab.id) }, close: { close(tab.id) },
                         reorder: DragGesture(minimumDistance: 5, coordinateSpace: .named("page-tabs"))
                             .updating($drag) { value, state, _ in state = Drag(id: tab.id, x: value.location.x) }
@@ -199,7 +199,7 @@ private struct PageTabStrip: View {
 
 private struct PageTab<Reorder: Gesture>: View {
     let title: String
-    let icon: String
+    let node: Library.Node?
     let active: Bool
     let select: () -> Void
     let close: () -> Void
@@ -211,7 +211,7 @@ private struct PageTab<Reorder: Gesture>: View {
         HStack(spacing: 0) {
             Button(action: select) {
                 HStack(spacing: 8) {
-                    Image(systemName: icon).foregroundStyle(Color.sub)
+                    NodeIcon(node: node)
                     Text(title).lineLimit(1)
                     Spacer(minLength: 0)
                 }

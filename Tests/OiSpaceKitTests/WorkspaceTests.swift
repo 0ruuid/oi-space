@@ -397,3 +397,27 @@ import Testing
     let removedLast = space.removeNode(remaining.id)
     #expect(removedLast && space.tabs.isEmpty && space.selection == nil)
 }
+
+@Test func customPageIconsRoundTripWithoutChangingNodeTypesOrWorkspaceIcons() throws {
+    var library = Library()
+    var space = Library.Space("项目")
+    space.icon = .emoji("🏠")
+    var folder = Library.Node("归档", kind: .folder)
+    folder.icon = .symbol("archivebox")
+    var document = Library.Node("说明", kind: .document, parent: folder.id)
+    document.icon = .emoji("👾")
+    var board = Library.Node("任务", kind: .board, parent: folder.id)
+    board.icon = .image(Data([2, 4, 6]))
+    space.nodes = [folder, document, board]
+    space.navigate(to: document.id)
+    library.spaces = [space]; library.active = space.id
+    let reloaded = try JSONDecoder().decode(Library.self, from: JSONEncoder().encode(library))
+    #expect(reloaded == library)
+    #expect(reloaded.spaces[0].selection == document.id)
+    #expect(reloaded.spaces[0].nodes.map(\.kind) == [.folder, .document, .board])
+    library.spaces[0].nodes[1].icon = nil
+    let reset = try JSONDecoder().decode(Library.self, from: JSONEncoder().encode(library))
+    #expect(reset.spaces[0].nodes[1].icon == nil && reset.spaces[0].nodes[2].icon == board.icon)
+    let legacy = Data(#"{"id":"00000000-0000-0000-0000-000000000001","kind":"document","title":"旧文档"}"#.utf8)
+    #expect(try JSONDecoder().decode(Library.Node.self, from: legacy).icon == nil)
+}

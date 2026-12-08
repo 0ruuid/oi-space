@@ -62,6 +62,14 @@ enum SnapshotFixture {
             switch page {
             case "no-tabs":
                 if let tab = example.activeTab { example.closeTab(tab) }
+            case "node-icon", "node-icons":
+                for i in example.nodes.indices {
+                    switch example.nodes[i].kind {
+                    case .document: example.nodes[i].icon = .emoji("👾")
+                    case .folder: example.nodes[i].icon = .symbol("archivebox")
+                    case .board: example.nodes[i].icon = .emoji("🎯")
+                    }
+                }
             case "spaces":
                 example.icon = .emoji("👩🏽‍💻")
             case "embeds", "embed-insert":

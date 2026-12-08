@@ -76,8 +76,7 @@ struct PagePicker: View {
                                             .font(.system(size: 9, weight: .semibold))
                                     } else { Color.clear }
                                 }.frame(width: 12, height: 16).foregroundStyle(Color.sub).accessibilityHidden(true)
-                                Image(systemName: row.node.kind.icon).foregroundStyle(Color.sub)
-                                    .frame(width: 16).accessibilityHidden(true)
+                                NodeIcon(node: row.node)
                                 Text(row.node.title).lineLimit(1)
                                 Spacer(minLength: 0)
                             }.font(.system(size: 13)).foregroundStyle(Color.ink)

@@ -14,12 +14,17 @@ public struct Library: Codable, Equatable, Sendable {
         return true
     }
 
+    public enum ItemIcon: Codable, Equatable, Sendable {
+        case emoji(String), image(Data), symbol(String)
+    }
+
     public struct Node: Codable, Identifiable, Equatable, Sendable {
         public enum Kind: String, CaseIterable, Codable, Sendable { case folder, document, board }
         public var id = UUID()
         public var kind: Kind
         public var title: String
         public var parent: UUID?
+        public var icon: ItemIcon? = nil
         public var blocks: [Block]?
         public var markdownSource: String?
         public var board: Board?
@@ -33,7 +38,7 @@ public struct Library: Codable, Equatable, Sendable {
         public var id = UUID()
         public var title: String
         public var nodes: [Node] = []
-        public enum Icon: Codable, Equatable, Sendable { case emoji(String), image(Data) }
+        public typealias Icon = ItemIcon
         public var icon: Icon? = nil
         // Keep the original selection key so pre-tab workspaces can restore their page.
         public private(set) var selection: UUID?

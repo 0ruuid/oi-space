@@ -1,7 +1,4 @@
-import AppKit
-import ImageIO
 import SwiftUI
-import UniformTypeIdentifiers
 import OiSpaceKit
 
 enum SpaceAppearance: String, CaseIterable {
@@ -19,16 +16,7 @@ struct SpaceAvatar: View {
     var body: some View {
         Circle().fill(Color.neutralGroup).frame(width: size, height: size)
             .overlay {
-                switch icon {
-                case .emoji(let emoji):
-                    Text(emoji).font(.system(size: size * 0.58)).fixedSize()
-                case .image(let data):
-                    if let image = NSImage(data: data) {
-                        Image(nsImage: image).resizable().scaledToFill()
-                            .frame(width: size, height: size).clipShape(Circle())
-                    } else { fallback }
-                case nil: fallback
-                }
+                ItemIconFace(icon: icon, size: size, contentSize: size * 0.58, circularImage: true) { fallback }
             }
             .accessibilityHidden(true)
     }
@@ -43,7 +31,6 @@ struct SpaceEditor: View {
     let space: Library.Space
     @State private var title: String
     @State private var icon: Library.Space.Icon?
-    @State private var category: Int
     @State private var error: String?
     let save: (String, Library.Space.Icon?) -> Bool
 
@@ -51,21 +38,8 @@ struct SpaceEditor: View {
         self.space = space
         _title = State(initialValue: space.title)
         _icon = State(initialValue: space.icon)
-        if case .emoji(let value) = space.icon {
-            _category = State(initialValue: Self.catalog.firstIndex { $0.emoji.contains(value) } ?? 0)
-        } else { _category = State(initialValue: 0) }
         self.save = save
     }
-
-    private static let catalog: [(title: String, emoji: [String])] = {
-        guard let url = Bundle.main.url(forResource: "EmojiCatalog", withExtension: "txt"),
-              let contents = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return contents.split(separator: "\n").compactMap { line in
-            let columns = line.split(separator: "\t", maxSplits: 1)
-            guard columns.count == 2 else { return nil }
-            return (String(columns[0]), columns[1].split(separator: " ").map(String.init))
-        }
-    }()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -79,33 +53,7 @@ struct SpaceEditor: View {
                         .accessibilityLabel("空间名称").onSubmit(commit)
                 }
             }
-            if Self.catalog.indices.contains(category) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 4) {
-                        ForEach(Self.catalog.indices, id: \.self) { index in
-                            Button { category = index } label: {
-                                Text(Self.catalog[index].title).font(.system(size: 12, weight: .medium))
-                                    .frame(maxWidth: .infinity).frame(height: 28).contentShape(Rectangle())
-                            }.buttonStyle(QuietButton(fill: category == index ? .picked : .clear))
-                                .accessibilityAddTraits(category == index ? .isSelected : [])
-                        }
-                    }
-                    ScrollView {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 10), spacing: 4) {
-                            ForEach(Self.catalog[category].emoji, id: \.self) { emoji in
-                                let selected = icon == .emoji(emoji)
-                                Button { icon = .emoji(emoji); error = nil } label: {
-                                    Text(emoji).font(.system(size: 21)).frame(maxWidth: .infinity).frame(height: 32)
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(QuietButton(fill: selected ? .picked : .clear))
-                                    .accessibilityAddTraits(selected ? .isSelected : [])
-                            }
-                        }.padding(8).background(HideNativeScrollTrack())
-                    }.scrollIndicators(.hidden).frame(height: 224)
-                        .background(Color.shell, in: RoundedRectangle(cornerRadius: Corners.card))
-                        .id(category)
-                }
-            }
+            EmojiGrid(icon: icon) { icon = .emoji($0); error = nil }
             if let error { Text(error).font(.caption).foregroundStyle(Color.red) }
             HStack(spacing: 8) {
                 SheetButton(title: "上传图片", action: pickImage)
@@ -126,23 +74,9 @@ struct SpaceEditor: View {
     }
 
     private func pickImage() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = false
-        guard let window = NSApp.keyWindow else { return }
-        panel.beginSheetModal(for: window) { response in
-            MainActor.assumeIsolated {
-                guard response == .OK, let url = panel.url else { return }
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 192
-                      ] as CFDictionary),
-                      let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-                    error = "无法读取这张图片"; return
-                }
-                icon = .image(png); error = nil
-            }
+        IconImagePicker.open { data in
+            if let data { icon = .image(data); error = nil }
+            else { error = "无法读取这张图片" }
         }
     }
 }
