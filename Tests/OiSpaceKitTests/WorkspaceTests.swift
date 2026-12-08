@@ -445,3 +445,20 @@ import Testing
     #expect(DocumentEmbed.videoProvider(for: lookalike) == nil)
     #expect(DocumentEmbed.videoLink(URL(fileURLWithPath: "/tmp/movie.mp4")) == nil)
 }
+
+@Test func deletingEmptyBlocksDoesNotMergeOrRemoveAtomicNeighbors() throws {
+    let image = Block(embed: DocumentEmbed(.image)), table = Block(table: DocumentTable())
+    let empty = Block(), next = Block("接下来的正文", kind: .heading)
+    let afterMedia = try #require(BlockEdit.deleteEmptyBlock(in: [image, empty, next], at: NSRange(location: 2, length: 0), backwards: true))
+    #expect(afterMedia.blocks == [image, next] && afterMedia.caret == 2)
+    let between = try #require(BlockEdit.deleteEmptyBlock(in: [image, empty, table], at: NSRange(location: 2, length: 0), backwards: true))
+    #expect(between.blocks == [image, table])
+    let start = try #require(BlockEdit.deleteEmptyBlock(in: [empty, next], at: NSRange(location: 0, length: 0), backwards: true))
+    #expect(start.blocks == [next] && start.caret == 0)
+    let previous = Block("前文😀", kind: .quote)
+    let end = try #require(BlockEdit.deleteEmptyBlock(in: [previous, Block("", kind: .code)], at: NSRange(location: previous.text.utf16.count + 1, length: 0), backwards: false))
+    #expect(end.blocks == [previous] && end.caret == previous.text.utf16.count)
+    #expect(BlockEdit.deleteEmptyBlock(in: [empty], at: NSRange(location: 0, length: 0), backwards: true) == nil)
+    #expect(BlockEdit.deleteEmptyBlock(in: [image], at: NSRange(location: 0, length: 0), backwards: true) == nil)
+    #expect(BlockEdit.deleteEmptyBlock(in: [next], at: NSRange(location: 0, length: 0), backwards: true) == nil)
+}

@@ -107,6 +107,25 @@ public enum BlockEdit {
         return (next, start + next[index].text.utf16.count + 1)
     }
 
+    /// Delete the empty block itself, not the separator or its neighbor.
+    public static func deleteEmptyBlock(in blocks: [Block], at selection: NSRange, backwards: Bool) -> (blocks: [Block], caret: Int)? {
+        guard !blocks.isEmpty, selection.length == 0 else { return nil }
+        let position = blockLocation(in: blocks, offset: selection.location)
+        guard position.offset == 0, blocks[position.index].text.isEmpty,
+              !blocks[position.index].kind.isAtomic else { return nil }
+        guard blocks.count > 1 else {
+            return blocks[0].kind == .paragraph ? nil : ([Block()], 0)
+        }
+        var next = blocks
+        next.remove(at: position.index)
+        let before = next.indices.reversed().first { $0 < position.index && !next[$0].kind.isAtomic && next[$0].kind != .divider }
+        let after = next.indices.first { $0 >= position.index && !next[$0].kind.isAtomic && next[$0].kind != .divider }
+        let preferred = backwards ? before ?? after : after ?? before
+        guard let destination = preferred else { return deleteBlock(in: blocks, at: position.index) }
+        let start = next.prefix(destination).reduce(0) { $0 + $1.text.utf16.count + 1 }
+        return (next, start + (destination < position.index ? next[destination].text.utf16.count : 0))
+    }
+
     public static func deleteBlock(in blocks: [Block], at index: Int) -> (blocks: [Block], caret: Int)? {
         guard blocks.indices.contains(index) else { return nil }
         var next = blocks

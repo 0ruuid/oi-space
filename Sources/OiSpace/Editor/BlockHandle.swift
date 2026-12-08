@@ -18,7 +18,8 @@ import SwiftUI
     }
     override func mouseEntered(with event: NSEvent) { inside = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true; editor?.refreshGutter(afterLeaving: event) }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: add ? .arrow : .openHand) }
+    var pointer: NSCursor { add ? .pointingHand : .openHand }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: pointer) }
     override func mouseDown(with event: NSEvent) { editor?.beginGutterAction(add: add, event: event) }
     override func mouseDragged(with event: NSEvent) { if !add { editor?.updateBlockDrag(event) } }
     override func mouseUp(with event: NSEvent) { if !add { editor?.endBlockDrag(event) } }

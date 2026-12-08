@@ -265,9 +265,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private var toggledFormats: [Block.Format: Bool] = [:]
     private var hover: Int?
     private var dragSource: Int?
-    private var dragDestination: Int?
+    private let dropGuide = BlockDropGuide(frame: .zero)
     private var dragOrigin = NSPoint.zero
     private var dragGhost: NSHostingView<BlockDragPreview>?
+    private var holdsDragCursor = false
     private var dragPointerOffset = NSPoint.zero
     private let addHandle = BlockHandle(frame: .zero)
     private let moveHandle = BlockHandle(frame: .zero)
@@ -313,7 +314,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             }
             let view = NSHostingView(rootView: AnyView(DocumentTableView(session: session)))
             view.sizingOptions = []; view.safeAreaRegions = []
-            addSubview(view)
+            addSubview(view, positioned: .below, relativeTo: addHandle)
             tables[id] = HostedTable(session: session, view: view)
         }
         guard let hosted = tables[block.id] else { return }
@@ -420,12 +421,16 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             let width = embedWidth(embed.kind)
             let frame = NSRect(x: textContainerOrigin.x + 4, y: line.fragment.minY,
                                width: width, height: embedHeight(block, kind: embed.kind))
-            if let view = embeds[block.id]?.view, view.frame != frame { view.frame = frame }
+            if let view = embeds[block.id]?.view, view.frame != frame {
+                view.frame = frame
+                window?.invalidateCursorRects(for: self)
+            }
         }
-        for id in Set(embeds.keys).subtracting(active) { embeds.removeValue(forKey: id)?.view.removeFromSuperview() }
+        let removedEmbeds = Set(embeds.keys).subtracting(active)
+        for id in removedEmbeds { embeds.removeValue(forKey: id)?.view.removeFromSuperview() }
         let removedTables = Set(tables.keys).subtracting(activeTables)
         for id in removedTables { tables.removeValue(forKey: id)?.view.removeFromSuperview() }
-        if !removedTables.isEmpty { window?.invalidateCursorRects(for: self) }
+        if !removedTables.isEmpty || !removedEmbeds.isEmpty { window?.invalidateCursorRects(for: self) }
     }
 
     private func editEmbed(_ id: UUID) {
@@ -455,16 +460,17 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private var hasEditorMenu: Bool { slashPanel != nil || formattingPanel != nil || blockMenu != nil }
 
     func textCursorRegions() -> [NSRect] {
-        // The underlying NSTextView must never register its I-beam over a hosted table.
+        // Hosted content owns its own cursor, never the underlying NSTextView's I-beam.
         let visible = visibleRect
         var origin = visible.minY
         var regions: [NSRect] = []
-        for table in tables.values.map(\.view.frame).sorted(by: { $0.minY < $1.minY }) {
-            let gapEnd = min(visible.maxY, table.minY)
+        let surfaces = tables.values.map(\.view.frame) + embeds.values.map(\.view.frame)
+        for frame in surfaces.sorted(by: { $0.minY < $1.minY }) {
+            let gapEnd = min(visible.maxY, frame.minY)
             if gapEnd > origin {
                 regions.append(NSRect(x: visible.minX, y: origin, width: visible.width, height: gapEnd - origin))
             }
-            origin = max(origin, table.maxY)
+            origin = max(origin, frame.maxY)
         }
         if origin < visible.maxY {
             regions.append(NSRect(x: visible.minX, y: origin, width: visible.width, height: visible.maxY - origin))
@@ -474,15 +480,17 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     override func resetCursorRects() {
         guard isInteractive else { return }
-        if tables.isEmpty { super.resetCursorRects() }
+        if tables.isEmpty && embeds.isEmpty { super.resetCursorRects() }
         else { for rect in textCursorRegions() { addCursorRect(rect, cursor: .iBeam) } }
     }
 
     override func cursorUpdate(with event: NSEvent) {
         guard isInteractive else { return }
         let point = convert(event.locationInWindow, from: nil)
-        if !hasEditorMenu, tables.values.contains(where: { $0.view.frame.minY <= point.y && point.y < $0.view.frame.maxY }) { return }
         if hasEditorMenu, blockMenu?.frame.contains(point) != true { NSCursor.arrow.set() }
+        else if let handle = gutterHandle(at: point) { handle.pointer.set() }
+        else if tables.values.contains(where: { $0.view.frame.contains(point) }) ||
+            embeds.values.contains(where: { $0.view.frame.contains(point) }) { return }
         else if isEmbedGutter(at: point) { NSCursor.arrow.set() }
         else if (!codeTools.isHidden && codeTools.frame.contains(point)) || blockMenu?.frame.contains(point) == true {
             NSCursor.pointingHand.set()
@@ -535,6 +543,11 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         guard event.window === window else { return false }
         let point = convert(event.locationInWindow, from: nil)
         let hitTable = tables.values.first { $0.view.frame.contains(point) && visibleRect.contains(point) }
+        if !hasEditorMenu, event.type == .leftMouseDown, !event.modifierFlags.contains(.control),
+           !hasMarkedText(), let handle = gutterHandle(at: point) {
+            beginGutterAction(add: handle.add, event: event)
+            return true
+        }
         if event.type == .leftMouseDown {
             for hosted in tables.values where hosted.session !== hitTable?.session { hosted.session.clearSelection() }
         }
@@ -570,14 +583,15 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
         if event.type == .mouseMoved {
             positionGutter(at: hoveredBlock(at: point))
+            if let handle = gutterHandle(at: point) { handle.pointer.set(); return false }
             if !codeTools.isHidden, codeTools.frame.contains(point) {
                 NSCursor.pointingHand.set()
                 return true
             }
             return false
         }
-        guard event.type == .leftMouseDown, !hasMarkedText(),
-              let index = hoveredBlock(at: point), let lines = blockLines(index, start: start(of: index)) else { return false }
+        guard event.type == .leftMouseDown, !event.modifierFlags.contains(.control), !hasMarkedText(),
+              let index = hoveredBlock(at: point) else { return false }
         positionGutter(at: index)
         let code = last.blocks[index].kind == .code
         if code, !codeTools.isHidden, codeTools.frame.contains(point) {
@@ -590,10 +604,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             }
             return true
         }
-        let x = textContainerOrigin.x
-        let center = gutterCenter(for: index, line: lines.first)
-        guard abs(center - point.y) < 12, (x - 49 ..< x - 5).contains(point.x) else { return false }
-        beginGutterAction(add: point.x < x - 27, event: event)
+        guard let handle = gutterHandle(at: point) else { return false }
+        beginGutterAction(add: handle.add, event: event)
         return true
     }
 
@@ -748,8 +760,15 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             closeMenu()
             return true
         }
+        if selector == #selector(deleteBackward(_:)) || selector == #selector(deleteForward(_:)) {
+            if let removed = BlockEdit.deleteEmptyBlock(in: last.blocks, at: range, backwards: selector == #selector(deleteBackward(_:))) {
+                last.selected = range
+                closeMenu(); closeFormatting()
+                apply(State(blocks: removed.blocks, selected: NSRange(location: removed.caret, length: 0)), name: "删除空区块")
+                return true
+            }
+        }
         if selector == #selector(deleteBackward(_:)), range.length == 0, position.offset == 0 {
-            if block.text.isEmpty, block.kind == .code { setKind(.paragraph, at: position.index); return true }
             guard position.index > 0 else { return false }
             let a = last.blocks[position.index - 1].kind, b = last.blocks[position.index].kind
             if a.isAtomic || b.isAtomic { return true }
@@ -1304,7 +1323,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         for (i, block) in last.blocks.enumerated() {
             defer { offset += block.text.utf16.count + 1 }
             if block.kind == .numbered { list += 1 } else { list = 0 }
-            let needsMark = [.bullet, .numbered, .todo, .quote, .divider].contains(block.kind) || dragSource == i
+            let needsMark = [.bullet, .numbered, .todo, .quote, .divider].contains(block.kind)
             guard needsMark, let lines = blockLines(i, start: offset),
                   lines.first.rect.union(lines.last.rect).intersects(dirtyRect.insetBy(dx: -60, dy: -8)) else { continue }
             let centerY = lines.first.center
@@ -1336,14 +1355,6 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             default: break
             }
         }
-        if let dragDestination, let source = dragSource, dragDestination != source, dragDestination != source + 1, !last.blocks.isEmpty {
-            let i = min(dragDestination, last.blocks.count - 1)
-            if let lines = blockLines(i, start: start(of: i)) {
-                NSColor(Color.actionBlue).setFill()
-                let y = dragDestination == last.blocks.count ? lines.last.rect.maxY + 6 : lines.first.rect.minY - (last.blocks[i].kind == .code ? 34 : 3)
-                NSBezierPath(rect: NSRect(x: guideX - 4, y: y, width: max(20, bounds.width - guideX * 2), height: 2)).fill()
-            }
-        }
     }
     override func mouseDown(with event: NSEvent) {
         guard isInteractive else { return }
@@ -1353,8 +1364,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             let x = textContainerOrigin.x
             let handleCenter = gutterCenter(for: index, line: lines.first)
             let onHandle = abs(handleCenter - point.y) < 13
-            if onHandle, point.x >= x - 49, point.x < x - 27 { positionGutter(at: index); beginGutterAction(add: true, event: event); return }
-            if onHandle, point.x >= x - 27, point.x < x - 5 { positionGutter(at: index); beginGutterAction(add: false, event: event); return }
+            positionGutter(at: index)
+            if let handle = gutterHandle(at: point) { beginGutterAction(add: handle.add, event: event); return }
             if onHandle, last.blocks[index].kind == .todo, (x...(x + 21)).contains(point.x) {
                 var next = last; next.blocks[index].checked.toggle(); apply(next, name: "切换待办"); return
             }
@@ -1403,7 +1414,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         guard let index, let lines = blockLines(index, start: start(of: index)) else {
             addHandle.isHidden = true; moveHandle.isHidden = true; codeTools.isHidden = true; return
         }
-        let x = textContainerOrigin.x
+        let wideTable = last.blocks[index].table?.wide == true
+        let x = wideTable ? min(52, textContainerOrigin.x) : textContainerOrigin.x
         let y = (gutterCenter(for: index, line: lines.first) - 11).rounded()
         for (handle, left) in [(addHandle, x - 47), (moveHandle, x - 25)] {
             handle.frame = NSRect(x: left, y: y, width: 20, height: 22) // grid: ok alignment to text midpoint
@@ -1411,6 +1423,11 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
         if last.blocks[index].kind == .code { showCodeTools(at: index, top: max(3, lines.first.rect.minY - 31)) }
         else { codeTools.isHidden = true }
+    }
+
+    private func gutterHandle(at point: NSPoint) -> BlockHandle? {
+        guard visibleRect.contains(point) else { return nil }
+        return [addHandle, moveHandle].first { !$0.isHidden && $0.frame.contains(point) }
     }
 
     func hideBlockControls() { closeBlockMenu(); cancelBlockDrag(); positionGutter(at: nil) }
@@ -1446,13 +1463,16 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             dragPointerOffset = NSPoint(x: dragOrigin.x - ghost.frame.minX, y: dragOrigin.y - ghost.frame.minY)
             addSubview(ghost); dragGhost = ghost
             codeTools.isHidden = true
-            NSCursor.closedHand.push()
+            addHandle.isHidden = true; moveHandle.isHidden = true
+            if window?.isKeyWindow == true { NSCursor.closedHand.push(); holdsDragCursor = true }
         }
         _ = autoscroll(with: event)
         let current = convert(event.locationInWindow, from: nil)
         dragGhost?.setFrameOrigin(NSPoint(x: current.x - dragPointerOffset.x, y: current.y - dragPointerOffset.y))
-        dragDestination = targetGap(at: current)
-        needsDisplay = true
+        if let gap = targetGap(at: current), let frame = dropGuideFrame(at: gap, source: source) {
+            dropGuide.frame = frame
+            if dropGuide.superview == nil { addSubview(dropGuide, positioned: .above, relativeTo: nil) }
+        } else { dropGuide.removeFromSuperview() }
     }
 
     private func targetGap(at point: NSPoint) -> Int? {
@@ -1460,10 +1480,37 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         var offset = 0
         for (index, block) in last.blocks.enumerated() {
             defer { offset += block.text.utf16.count + 1 }
-            guard let lines = blockLines(index, start: offset) else { continue }
-            if point.y <= (lines.first.rect.minY + lines.last.rect.maxY) / 2 { return index }
+            if let frame = blockDropBounds(index, start: offset), point.y <= frame.midY { return index }
         }
         return last.blocks.count
+    }
+
+    func dropGuideFrame(at gap: Int, source: Int) -> NSRect? {
+        guard (0...last.blocks.count).contains(gap), gap != source, gap != source + 1 else { return nil }
+        let upper = gap > 0 ? blockDropBounds(gap - 1, start: start(of: gap - 1)) : nil
+        let lower = gap < last.blocks.count ? blockDropBounds(gap, start: start(of: gap)) : nil
+        // Align to the target, including wide tables, without ever drawing on the player's surface.
+        guard let target = lower ?? upper else { return nil }
+        let y: CGFloat
+        if let upper, let lower {
+            y = min(lower.minY - 2, (upper.maxY + lower.minY) / 2)
+        } else if let lower { y = lower.minY - 4 }
+        else { y = target.maxY + 4 }
+        return NSRect(x: target.minX, y: y.rounded() - 1, width: target.width, height: 2)
+    }
+
+    private func blockDropBounds(_ index: Int, start: Int) -> NSRect? {
+        let block = last.blocks[index]
+        if let embed = embeds[block.id]?.view { return embed.frame }
+        if let table = tables[block.id]?.view {
+            return table.frame.insetBy(dx: DocumentTableView.sideGutter, dy: 0)
+        }
+        guard let lines = blockLines(index, start: start) else { return nil }
+        let code = block.kind == .code
+        let top = code ? max(3, lines.first.rect.minY - 31) : lines.first.rect.minY
+        let bottom = lines.last.rect.maxY + (code ? 14 : 0)
+        let x = textContainerOrigin.x + 4
+        return NSRect(x: x, y: top, width: max(1, bounds.width - 2 * x), height: bottom - top)
     }
 
     func endBlockDrag(_ event: NSEvent) {
@@ -1479,8 +1526,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     private func cancelBlockDrag() {
-        if let dragGhost { dragGhost.removeFromSuperview(); self.dragGhost = nil; NSCursor.pop() }
-        dragSource = nil; dragDestination = nil; pressWindowPoint = nil; needsDisplay = true
+        dragGhost?.removeFromSuperview(); dragGhost = nil
+        if holdsDragCursor { NSCursor.pop(); holdsDragCursor = false }
+        dropGuide.removeFromSuperview()
+        dragSource = nil; pressWindowPoint = nil
     }
 
     private func moveBlock(_ source: Int, to gap: Int) {
@@ -1657,6 +1706,16 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let result = super.resignFirstResponder()
         if result { closeMenu(); closeFormatting(); hideBlockControls() }
         return result
+    }
+}
+
+/// Render above the hosted player, table, and drag preview without taking mouse input.
+final class BlockDropGuide: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(Color.actionBlue).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 1, yRadius: 1).fill()
     }
 }
 
