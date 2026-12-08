@@ -22,8 +22,8 @@ import OiSpaceKit
     var body: some Scene {
         // A primary Window scene quits with its window. Keep the workspace running after close.
         WindowGroup("oi-space", id: "main") {
-            ContentView(store: store, appearance: $appearance, editSpaceInSettings: { id in
-                settings.section = .spaces
+            ContentView(store: store, appearance: $appearance, selectSettings: { id in
+                settings.section = id == nil ? .general : .spaces
                 settings.space = id
             })
                 .focusEffectDisabled()

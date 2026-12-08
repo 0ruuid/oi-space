@@ -44,7 +44,7 @@ struct SettingsPage: View {
         }
         .frame(width: 860, height: 536)
         .foregroundStyle(Color.ink).background(Color.page)
-        .focusEffectDisabled().background(NativeFocusAppearance())
+        .focusEffectDisabled().background(NativeFocusAppearance()).background(HiddenSettingsTitle())
         .alert("无法保存", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("好") { store.error = nil }
         } message: { Text(store.error ?? "") }
@@ -158,6 +158,25 @@ struct SettingsPage: View {
                     do { try await worker.value; lastBackup = url }
                     catch { exportError = error.localizedDescription }
                 }
+            }
+        }
+    }
+}
+
+/// Hide only the automatic title, leaving the native title bar and window controls intact.
+private struct HiddenSettingsTitle: NSViewRepresentable {
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {}
+
+    final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            window.titleVisibility = .hidden
+            // Settings may still be applying the scene's title-bar configuration.
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                window.titleVisibility = .hidden
             }
         }
     }

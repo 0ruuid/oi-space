@@ -9,7 +9,7 @@ extension Library.Node.Kind {
 struct ContentView: View {
     let store: WorkspaceStore
     @Binding var appearance: SpaceAppearance
-    var editSpaceInSettings: (UUID) -> Void = { _ in }
+    var selectSettings: (UUID?) -> Void = { _ in }
     @Environment(\.openSettings) private var openSettings
     @State private var embedRequest: EmbedRequest?
     @State private var pendingEmbed: DocumentEmbed?
@@ -440,7 +440,10 @@ struct ContentView: View {
                 } items: { close in
                     ActionMenu(heading: "工作区", width: 208) {
                         Button { close(); createWorkspace() } label: { ActionMenuRow(title: "新建工作区", icon: "plus") }.buttonStyle(QuietButton())
-                        Button { close(); editSpaceInSettings(current.id); openSettings() } label: { ActionMenuRow(title: "编辑空间", icon: "pencil") }.buttonStyle(QuietButton())
+                        Button { close(); selectSettings(current.id); openSettings() } label: { ActionMenuRow(title: "编辑空间", icon: "pencil") }.buttonStyle(QuietButton())
+                        Button { close(); selectSettings(nil); openSettings() } label: {
+                            ActionMenuRow(title: "设置", icon: "gearshape")
+                        }.buttonStyle(QuietButton())
                         ActionMenuDivider()
                         ForEach(SpaceAppearance.allCases, id: \.self) { mode in
                             Button { appearance = mode; close() } label: {
