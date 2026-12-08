@@ -12,14 +12,20 @@ import SwiftUI
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func updateTrackingAreas() {
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect], owner: self)
         tracking = area; addTrackingArea(area)
         super.updateTrackingAreas()
     }
-    override func mouseEntered(with event: NSEvent) { inside = true; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) { pointer.set(); inside = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true; editor?.refreshGutter(afterLeaving: event) }
     var pointer: NSCursor { add ? .pointingHand : .openHand }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: pointer) }
+    override func cursorUpdate(with event: NSEvent) {
+        if !isHidden, visibleRect.contains(convert(event.locationInWindow, from: nil)) { pointer.set() }
+        else { super.cursorUpdate(with: event) }
+    }
+    override func resetCursorRects() {
+        if !isHidden, !visibleRect.isEmpty { addCursorRect(visibleRect, cursor: pointer) }
+    }
     override func mouseDown(with event: NSEvent) { editor?.beginGutterAction(add: add, event: event) }
     override func mouseDragged(with event: NSEvent) { if !add { editor?.updateBlockDrag(event) } }
     override func mouseUp(with event: NSEvent) { if !add { editor?.endBlockDrag(event) } }

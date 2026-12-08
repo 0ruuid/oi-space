@@ -21,6 +21,8 @@ struct ParagraphEditor: NSViewRepresentable {
         scroll.drawsBackground = false
         let storage = NSTextStorage()
         let layout = NSLayoutManager()
+        let typesetter = BlockTypesetter()
+        layout.typesetter = typesetter
         let container = NSTextContainer(size: NSSize(width: 600, height: CGFloat.greatestFiniteMagnitude))
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
@@ -32,6 +34,7 @@ struct ParagraphEditor: NSViewRepresentable {
         editor.textContainer?.widthTracksTextView = false
         editor.textContainer?.containerSize = NSSize(width: 600, height: CGFloat.greatestFiniteMagnitude)
         editor.textContainerInset = NSSize(width: 52, height: 12)
+        editor.blockTypesetter = typesetter
         editor.installGutter()
         editor.isRichText = false
         editor.focusRingType = .none
@@ -79,6 +82,15 @@ struct ParagraphEditor: NSViewRepresentable {
         scroll.editor?.attachmentURL = attachment; scroll.editor?.requestEmbed = requestEmbed
         scroll.setInteractive(isEnabled)
         scroll.editor?.connect(blocks: blocks, save: save)
+    }
+}
+
+/// The empty final block has no glyph. Lay it out with its own style, not the preceding newline's style.
+private final class BlockTypesetter: NSATSTypesetter {
+    var finalBlockAttributes: [NSAttributedString.Key: Any]?
+
+    override var attributesForExtraLineFragment: [NSAttributedString.Key: Any] {
+        finalBlockAttributes ?? super.attributesForExtraLineFragment
     }
 }
 
@@ -204,6 +216,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         var text: String { blocks.map(\.text).joined(separator: "\n") }
     }
 
+    fileprivate var blockTypesetter: BlockTypesetter?
     private var last = State(blocks: [], selected: NSRange(location: 0, length: 0))
     private var save: ([Block]) -> Bool = { _ in true }
     private var rendering = false
@@ -264,6 +277,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private var dismissedCommand: String?
     private var toggledFormats: [Block.Format: Bool] = [:]
     private var hover: Int?
+    private var hoverPointInWindow: NSPoint?
     private var dragSource: Int?
     private let dropGuide = BlockDropGuide(frame: .zero)
     private var dragOrigin = NSPoint.zero
@@ -462,39 +476,45 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     func textCursorRegions() -> [NSRect] {
         // Hosted content owns its own cursor, never the underlying NSTextView's I-beam.
         let visible = visibleRect
-        var origin = visible.minY
+        let inset = textContainerOrigin.x
+        let textArea = visible.intersection(NSRect(x: inset, y: visible.minY, width: max(0, bounds.width - 2 * inset), height: visible.height))
+        guard !textArea.isEmpty else { return [] }
+        var origin = textArea.minY
         var regions: [NSRect] = []
         let surfaces = tables.values.map(\.view.frame) + embeds.values.map(\.view.frame)
         for frame in surfaces.sorted(by: { $0.minY < $1.minY }) {
-            let gapEnd = min(visible.maxY, frame.minY)
+            let gapEnd = min(textArea.maxY, frame.minY)
             if gapEnd > origin {
-                regions.append(NSRect(x: visible.minX, y: origin, width: visible.width, height: gapEnd - origin))
+                regions.append(NSRect(x: textArea.minX, y: origin, width: textArea.width, height: gapEnd - origin))
             }
             origin = max(origin, frame.maxY)
         }
-        if origin < visible.maxY {
-            regions.append(NSRect(x: visible.minX, y: origin, width: visible.width, height: visible.maxY - origin))
+        if origin < textArea.maxY {
+            regions.append(NSRect(x: textArea.minX, y: origin, width: textArea.width, height: textArea.maxY - origin))
         }
         return regions
     }
 
     override func resetCursorRects() {
         guard isInteractive else { return }
-        if tables.isEmpty && embeds.isEmpty { super.resetCursorRects() }
-        else { for rect in textCursorRegions() { addCursorRect(rect, cursor: .iBeam) } }
+        for rect in textCursorRegions() { addCursorRect(rect, cursor: .iBeam) }
+    }
+
+    func pointer(at point: NSPoint) -> NSCursor? {
+        guard isInteractive, visibleRect.contains(point) else { return nil }
+        if dragGhost != nil { return .closedHand }
+        if hasEditorMenu { return blockMenu?.frame.contains(point) == true ? .pointingHand : .arrow }
+        if let handle = gutterHandle(at: point) { return handle.pointer }
+        if !codeTools.isHidden, codeTools.frame.contains(point) { return .pointingHand }
+        let hosted = tables.values.contains(where: { $0.view.frame.contains(point) }) ||
+            embeds.values.contains(where: { $0.view.frame.contains(point) })
+        if hosted { return nil }
+        let inset = textContainerOrigin.x
+        return point.x >= inset && point.x < bounds.width - inset && !isEmbedGutter(at: point) ? .iBeam : .arrow
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        guard isInteractive else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        if hasEditorMenu, blockMenu?.frame.contains(point) != true { NSCursor.arrow.set() }
-        else if let handle = gutterHandle(at: point) { handle.pointer.set() }
-        else if tables.values.contains(where: { $0.view.frame.contains(point) }) ||
-            embeds.values.contains(where: { $0.view.frame.contains(point) }) { return }
-        else if isEmbedGutter(at: point) { NSCursor.arrow.set() }
-        else if (!codeTools.isHidden && codeTools.frame.contains(point)) || blockMenu?.frame.contains(point) == true {
-            NSCursor.pointingHand.set()
-        } else { super.cursorUpdate(with: event) }
+        pointer(at: convert(event.locationInWindow, from: nil))?.set()
     }
 
     private func isEmbedGutter(at point: NSPoint) -> Bool {
@@ -552,7 +572,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             for hosted in tables.values where hosted.session !== hitTable?.session { hosted.session.clearSelection() }
         }
         if hitTable != nil, !hasEditorMenu {
-            if event.type == .mouseMoved { positionGutter(at: hoveredBlock(at: point)) }
+            if event.type == .mouseMoved { refreshGutter(afterLeaving: event) }
             if event.type == .scrollWheel, let hitTable, hitTable.session.table.rows.count <= DocumentTableView.visibleRows,
                abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX), let scroll = enclosingScrollView {
                 scroll.scrollWheel(with: event)
@@ -582,12 +602,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             }
         }
         if event.type == .mouseMoved {
-            positionGutter(at: hoveredBlock(at: point))
-            if let handle = gutterHandle(at: point) { handle.pointer.set(); return false }
-            if !codeTools.isHidden, codeTools.frame.contains(point) {
-                NSCursor.pointingHand.set()
-                return true
-            }
+            refreshGutter(afterLeaving: event)
+            if let pointer = pointer(at: point), pointer !== NSCursor.iBeam { pointer.set(); return true }
             return false
         }
         guard event.type == .leftMouseDown, !event.modifierFlags.contains(.control), !hasMarkedText(),
@@ -881,11 +897,17 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     private func render(_ next: State, revealCaret: Bool = false) {
         let origin = editOrigin ?? enclosingScrollView?.contentView.bounds.origin
+        let hoveredID = hover.flatMap { last.blocks.indices.contains($0) ? last.blocks[$0].id : nil }
         rendering = true
         defer {
             if let origin { restoreViewport(origin) }
             rendering = false
             if revealCaret, editDepth == 0 { revealCaretIfNeeded() }
+            if dragSource == nil, let hoveredID {
+                codeToolIndex = nil
+                if let point = hoverPointInWindow { positionGutter(at: hoveredBlock(at: convert(point, from: nil))) }
+                else { positionGutter(at: last.blocks.firstIndex { $0.id == hoveredID }) }
+            }
         }
         last = next
         if string != next.text { string = next.text }
@@ -897,7 +919,6 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         if range != selectedRange() { setSelectedRange(range) }
         previousSelection = range
         needsDisplay = true
-        if let hover, dragSource == nil { codeToolIndex = nil; positionGutter(at: last.blocks.indices.contains(hover) ? hover : nil) }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -920,6 +941,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let clipOrigin = enclosingScrollView?.contentView.bounds.origin
         defer { if let clipOrigin, !rendering { restoreViewport(clipOrigin) } }
         var start = 0
+        var finalAttributes: [NSAttributedString.Key: Any]?
         storage.beginEditing()
         for (index, block) in last.blocks.enumerated() {
             let count = block.text.utf16.count
@@ -986,11 +1008,17 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                     }
                 }
             }
-            if index == last.blocks.count - 1, count == 0 { typingAttributes = attributes }
+            if index == last.blocks.count - 1 {
+                finalAttributes = attributes
+            }
             start += count + 1
         }
+        blockTypesetter?.finalBlockAttributes = finalAttributes
         storage.endEditing()
         if NSMaxRange(old) <= storage.length, old != selectedRange() { setSelectedRange(old) }
+        if old.location == storage.length, last.blocks.last?.text.isEmpty == true, let finalAttributes {
+            typingAttributes = finalAttributes
+        }
     }
 
     func format(_ format: Block.Format) {
@@ -1191,7 +1219,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.activeInActiveApp, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: bounds, options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect], owner: self)
         tracking = area; addTrackingArea(area)
     }
     override func scrollWheel(with event: NSEvent) {
@@ -1201,8 +1229,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        positionGutter(at: hoveredBlock(at: point))
-        super.mouseMoved(with: event)
+        refreshGutter(afterLeaving: event)
+        if let pointer = pointer(at: point) { pointer.set() }
     }
     override func mouseExited(with event: NSEvent) { refreshGutter(afterLeaving: event); super.mouseExited(with: event) }
 
@@ -1227,10 +1255,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         if character >= length, string.isEmpty || string.hasSuffix("\n") || string.hasSuffix("\u{2028}") {
             layoutManager.ensureLayout(for: textContainer)
             let extra = layoutManager.extraLineFragmentUsedRect
-            let height = layoutManager.defaultLineHeight(for: fallback)
-            used = extra.isEmpty ? NSRect(x: 0, y: 0, width: textContainer.size.width, height: height) : extra
-            fragmentRect = used
-            font = fallback
+            font = blockTypesetter?.finalBlockAttributes?[.font] as? NSFont ?? fallback
+            let height = layoutManager.defaultLineHeight(for: font)
+            used = extra.height <= 0 ? NSRect(x: 0, y: 0, width: textContainer.size.width, height: height) : extra
+            fragmentRect = layoutManager.extraLineFragmentRect.isEmpty ? used : layoutManager.extraLineFragmentRect
             baseline = used.minY + min(used.height, layoutManager.defaultBaselineOffset(for: font))
         } else {
             guard length > 0 else { return nil }
@@ -1240,8 +1268,13 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &line)
             fragmentRect = fragment
             used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-            baseline = fragment.minY + layoutManager.location(forGlyphAt: line.location).y
             font = textStorage?.attribute(.font, at: index, effectiveRange: nil) as? NSFont ?? fallback
+            if (string as NSString).character(at: index) == 10, line.length == 1 {
+                // TextKit gives a standalone newline a different glyph baseline than a typed letter.
+                baseline = used.minY + layoutManager.defaultBaselineOffset(for: font)
+            } else {
+                baseline = fragment.minY + layoutManager.location(forGlyphAt: line.location).y
+            }
         }
         let rect = used.offsetBy(dx: origin.x, dy: origin.y)
         let y = baseline + origin.y
@@ -1397,6 +1430,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     func refreshGutter(afterLeaving event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        hoverPointInWindow = visibleRect.contains(point) ? event.locationInWindow : nil
         positionGutter(at: hoveredBlock(at: point))
     }
 
