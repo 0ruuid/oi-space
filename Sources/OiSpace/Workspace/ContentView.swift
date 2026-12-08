@@ -9,7 +9,8 @@ extension Library.Node.Kind {
 struct ContentView: View {
     let store: WorkspaceStore
     @Binding var appearance: SpaceAppearance
-    @State private var editingSpace: Library.Space?
+    var editSpaceInSettings: (UUID) -> Void = { _ in }
+    @Environment(\.openSettings) private var openSettings
     @State private var embedRequest: EmbedRequest?
     @State private var pendingEmbed: DocumentEmbed?
     @State private var embedCompletion: ((DocumentEmbed) -> Void)?
@@ -66,7 +67,7 @@ struct ContentView: View {
     }
 
     private var showingDialog: Bool {
-        showingSearch || editingSpace != nil || embedRequest != nil || prompt != nil || deleteRequest != nil
+        showingSearch || embedRequest != nil || prompt != nil || deleteRequest != nil
     }
 
     var body: some View {
@@ -160,7 +161,6 @@ struct ContentView: View {
         .interactionBlocked(showingDialog)
         .overlay { workspaceDialog(space) }
         .onAppear {
-            if snapshot("space-edit") { editingSpace = space }
             if snapshot("space-create") { createWorkspace() }
             if snapshot("search") { openPageSearch() }
             if let space, let node {
@@ -183,12 +183,6 @@ struct ContentView: View {
     @ViewBuilder private func workspaceDialog(_ space: Library.Space?) -> some View {
         if showingSearch {
             DismissiblePanel(upper: true, close: closePageSearch) { searchSheet(space) }
-        } else if let editingSpace {
-            DismissiblePanel(close: { self.editingSpace = nil }) {
-                SpaceEditor(space: editingSpace, close: { self.editingSpace = nil }) { title, icon in
-                    store.editSpace(editingSpace.id) { $0.title = title; $0.icon = icon; return true }
-                }
-            }
         } else if let request = embedRequest {
             DismissiblePanel(close: { embedRequest = nil }) {
                 EmbedEditor(kind: request.kind, original: request.original, assets: store.attachments,
@@ -446,7 +440,7 @@ struct ContentView: View {
                 } items: { close in
                     ActionMenu(heading: "工作区", width: 208) {
                         Button { close(); createWorkspace() } label: { ActionMenuRow(title: "新建工作区", icon: "plus") }.buttonStyle(QuietButton())
-                        Button { close(); editingSpace = current } label: { ActionMenuRow(title: "编辑空间", icon: "pencil") }.buttonStyle(QuietButton())
+                        Button { close(); editSpaceInSettings(current.id); openSettings() } label: { ActionMenuRow(title: "编辑空间", icon: "pencil") }.buttonStyle(QuietButton())
                         ActionMenuDivider()
                         ForEach(SpaceAppearance.allCases, id: \.self) { mode in
                             Button { appearance = mode; close() } label: {
@@ -480,7 +474,10 @@ struct ContentView: View {
                             }
                         }
                     }.scrollIndicators(.hidden).frame(width: CGFloat(min(8, spaces.count) * 16), height: 28)
-                        .onChange(of: store.data.active, initial: true) { _, id in
+                        .onChange(of: spaces.map(\.id), initial: true) { _, _ in
+                            if let id = store.data.active { proxy.scrollTo(id, anchor: .center) }
+                        }
+                        .onChange(of: store.data.active) { _, id in
                             if let id { withAnimation(reduceMotion ? nil : Motion.settle) { proxy.scrollTo(id, anchor: .center) } }
                         }
                 }

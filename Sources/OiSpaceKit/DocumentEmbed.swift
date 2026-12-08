@@ -13,6 +13,11 @@ public struct DocumentEmbed: Codable, Equatable, Sendable {
         self.kind = kind; self.source = source; self.file = file; self.title = title
     }
 
+    public static func attachmentURL(named name: String, in directory: URL) -> URL? {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"), !name.contains("\0") else { return nil }
+        return directory.appendingPathComponent(name, isDirectory: false)
+    }
+
     public static func webURL(_ text: String) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains(where: \.isWhitespace),

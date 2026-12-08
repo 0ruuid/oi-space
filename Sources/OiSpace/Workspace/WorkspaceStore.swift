@@ -9,10 +9,9 @@ import OiSpaceKit
     let attachments: URL
 
     func attachmentURL(_ name: String) -> URL? {
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\") else { return nil }
-        return attachments.appendingPathComponent(name, isDirectory: false)
+        DocumentEmbed.attachmentURL(named: name, in: attachments)
     }
-    private var canWrite = true
+    private(set) var canWrite = true
 
     init(url: URL, seed: () -> Library = { Library() }) {
         file = LocalFile(url)

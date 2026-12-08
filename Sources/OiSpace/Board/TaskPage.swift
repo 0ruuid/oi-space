@@ -84,7 +84,7 @@ struct TaskPage: View {
                                 }.foregroundStyle(colors.text).padding(.horizontal, 8).frame(height: 20)
                                     .background(colors.chip, in: Capsule())
                             }.padding(.leading, 28).padding(.trailing, 4)
-                            PropertyReorder(fields: board.fields, move: moveField) { field in
+                            ReorderRows(items: board.fields, title: \.title, move: moveField) { field in
                                 propertyRow(field.title, icon: field.kind.icon) {
                                     BoardFieldEditor(field: field, value: card.values[field.id], progressOverride: card.progressColors?[field.id],
                                                      setProgressColor: { rgb in

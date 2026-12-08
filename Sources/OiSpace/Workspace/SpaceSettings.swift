@@ -40,21 +40,21 @@ struct SpaceAvatar: View {
 }
 
 struct SpaceEditor: View {
-    let close: () -> Void
+    let space: Library.Space
     @State private var title: String
     @State private var icon: Library.Space.Icon?
     @State private var category: Int
     @State private var error: String?
-    @FocusState private var nameField: Bool
     let save: (String, Library.Space.Icon?) -> Bool
 
-    init(space: Library.Space, close: @escaping () -> Void, save: @escaping (String, Library.Space.Icon?) -> Bool) {
+    init(space: Library.Space, save: @escaping (String, Library.Space.Icon?) -> Bool) {
+        self.space = space
         _title = State(initialValue: space.title)
         _icon = State(initialValue: space.icon)
         if case .emoji(let value) = space.icon {
             _category = State(initialValue: Self.catalog.firstIndex { $0.emoji.contains(value) } ?? 0)
         } else { _category = State(initialValue: 0) }
-        self.close = close; self.save = save
+        self.save = save
     }
 
     private static let catalog: [(title: String, emoji: [String])] = {
@@ -69,12 +69,12 @@ struct SpaceEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("编辑空间").font(.title3.bold())
+            Text("编辑空间").font(.system(size: 16, weight: .semibold))
             HStack(spacing: 12) {
                 SpaceAvatar(title: title, icon: icon, size: 48)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("名称").font(.caption).foregroundStyle(Color.sub)
-                    TextField("空间名称", text: $title).textFieldStyle(.plain).focused($nameField)
+                    TextField("空间名称", text: $title).textFieldStyle(.plain)
                         .sheetFieldSurface()
                         .accessibilityLabel("空间名称").onSubmit(commit)
                 }
@@ -111,19 +111,18 @@ struct SpaceEditor: View {
                 SheetButton(title: "上传图片", action: pickImage)
                 SheetButton(title: "恢复默认") { icon = nil; error = nil }.disabled(icon == nil)
                 Spacer(minLength: 0)
-                SheetButton(title: "取消", action: close)
-                SheetButton(title: "保存", primary: true, action: commit).keyboardShortcut(.defaultAction)
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                SheetButton(title: "保存", primary: true, action: commit)
+                    .disabled(cleanTitle.isEmpty || (cleanTitle == space.title && icon == space.icon))
             }
-        }.padding(24).frame(width: 472)
-            .foregroundStyle(Color.ink).focusEffectDisabled().background(NativeFocusAppearance())
-            .task { nameField = true }
+        }.frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
+    private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private func commit() {
-        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
-        if save(title, icon) { close() } else { error = "无法保存空间" }
+        guard !cleanTitle.isEmpty else { return }
+        if save(cleanTitle, icon) { title = cleanTitle; error = nil }
+        else { error = "无法保存空间" }
     }
 
     private func pickImage() {

@@ -4,6 +4,7 @@ import OiSpaceKit
 
 @main struct OiSpaceApp: App {
     @State private var store: WorkspaceStore
+    @State private var settings = SettingsSelection()
     @AppStorage("workspaceAppearance") private var appearance: SpaceAppearance = .system
     private let env = ProcessInfo.processInfo.environment
 
@@ -21,7 +22,10 @@ import OiSpaceKit
     var body: some Scene {
         // A primary Window scene quits with its window. Keep the workspace running after close.
         WindowGroup("oi-space", id: "main") {
-            ContentView(store: store, appearance: $appearance)
+            ContentView(store: store, appearance: $appearance, editSpaceInSettings: { id in
+                settings.section = .spaces
+                settings.space = id
+            })
                 .focusEffectDisabled()
                 .background(NativeFocusAppearance())
                 .preferredColorScheme(env["APP_APPEARANCE"] == "dark" ? .dark : env["APP_APPEARANCE"] == "light" ? .light : appearance.scheme)
@@ -41,5 +45,9 @@ import OiSpaceKit
         }
         .windowStyle(.hiddenTitleBar)
         .commands { CommandGroup(replacing: .newItem) {} }
+        Settings {
+            SettingsPage(store: store, appearance: $appearance, selection: settings)
+                .preferredColorScheme(appearance.scheme)
+        }
     }
 }

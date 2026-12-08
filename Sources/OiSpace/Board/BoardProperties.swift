@@ -72,7 +72,7 @@ struct BoardProperties: View {
         VStack(spacing: 4) {
             if !fields.isEmpty {
                 ScrollView {
-                    PropertyReorder(fields: fields, move: { source, target, after in
+                    ReorderRows(items: fields, title: \.title, move: { source, target, after in
                         withAnimation(reduceMotion ? nil : Motion.settle) {
                             _ = change { $0.moveField(source, relativeTo: target, after: after) }
                         }

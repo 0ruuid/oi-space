@@ -5,6 +5,15 @@ public struct Library: Codable, Equatable, Sendable {
     public var active: UUID?
     public init() {}
 
+    @discardableResult public mutating func moveSpace(_ id: UUID, relativeTo target: UUID, after: Bool) -> Bool {
+        guard id != target, let from = spaces.firstIndex(where: { $0.id == id }),
+              let to = spaces.firstIndex(where: { $0.id == target }) else { return false }
+        let destination = to + (after ? 1 : 0) - (from < to ? 1 : 0)
+        guard from != destination else { return false }
+        spaces.insert(spaces.remove(at: from), at: destination)
+        return true
+    }
+
     public struct Node: Codable, Identifiable, Equatable, Sendable {
         public enum Kind: String, CaseIterable, Codable, Sendable { case folder, document, board }
         public var id = UUID()
