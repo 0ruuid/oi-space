@@ -17,11 +17,12 @@ public struct Block: Codable, Identifiable, Equatable, Sendable {
         public var start: Int
         public var length: Int
         public var format: Format
-        public init(start: Int, length: Int, format: Format) {
-            self.start = start; self.length = length; self.format = format
+        public var rgb: UInt32?
+        public init(start: Int, length: Int, format: Format, rgb: UInt32? = nil) {
+            self.start = start; self.length = length; self.format = format; self.rgb = rgb
         }
     }
-    public enum Format: String, Codable, CaseIterable, Sendable { case bold, italic, underline, strike, inlineCode }
+    public enum Format: String, Codable, CaseIterable, Sendable { case bold, italic, underline, strike, inlineCode, textColor, highlight }
 
     public enum Kind: String, Codable, CaseIterable, Sendable {
         case paragraph, heading, bullet, numbered, todo, quote, code, divider, embed, table

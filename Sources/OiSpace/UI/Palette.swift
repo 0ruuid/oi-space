@@ -17,6 +17,7 @@ extension Color {
     static let menuBorder = adaptive(0xE5E3DF, 0x454340)
     static let placeholderInk = adaptive(0x817C73, 0xA7A197)
     static let codePaper = adaptive(0xF7F6F4, 0x252523)
+    static let inlineCodePaper = adaptive(0xEEEAE5, 0x37312E)
     static let codeKeyword = adaptive(0x8B4486, 0xD7A4D2)
     static let codeLiteral = adaptive(0xAC4C3A, 0xE5A48C)
     static let codeComment = adaptive(0x666F61, 0xA4AD9D)

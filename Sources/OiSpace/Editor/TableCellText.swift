@@ -3,6 +3,19 @@ import SwiftUI
 import OiSpaceKit
 
 @MainActor enum TableCellTypography {
+    static let inset = NSSize(width: 8, height: 8)
+
+    static func height(_ cell: DocumentTable.Cell, width: CGFloat, header: Bool, alignment: DocumentTable.Alignment) -> CGFloat {
+        let storage = NSTextStorage(attributedString: attributed(cell, header: header, alignment: alignment))
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: max(1, width - inset.width * 2), height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        layout.ensureLayout(for: container)
+        return ceil(max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY) + inset.height * 2)
+    }
+
     static func attributed(_ cell: DocumentTable.Cell, header: Bool, alignment: DocumentTable.Alignment) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = switch alignment { case .leading: .left; case .center: .center; case .trailing: .right }
@@ -13,14 +26,17 @@ import OiSpaceKit
         for run in cell.runs where run.start >= 0 && run.start < value.length && run.length > 0 {
             let range = NSRange(location: run.start, length: min(value.length - run.start, run.length))
             let weight: NSFont.Weight = run.bold || header ? .semibold : .regular
-            if run.bold || run.code {
-                value.addAttribute(.font, value: run.code ? NSFont.monospacedSystemFont(ofSize: 12, weight: weight) : NSFont.systemFont(ofSize: 13, weight: weight), range: range)
-            }
-            if run.code { value.addAttribute(.backgroundColor, value: NSColor(Color.codePaper), range: range) }
-            if run.link != nil {
-                value.addAttributes([.foregroundColor: NSColor(Color.actionBlue), .underlineStyle: 1], range: range)
-            }
+            let size = CGFloat(run.fontSize.map { min(32, max(10, $0)) } ?? (run.code ? 12 : 13))
+            let face = run.code ? NSFont.monospacedSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+            value.addAttribute(.font, value: run.italic == true ? NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) : face, range: range)
+            if run.code { value.addAttributes([.inlineCodeChip: true, .foregroundColor: NSColor(Color.codeLiteral)], range: range) }
+            if run.link != nil { value.addAttributes([.foregroundColor: NSColor(Color.actionBlue), .underlineStyle: 1], range: range) }
+            if run.underline == true { value.addAttribute(.underlineStyle, value: 1, range: range) }
+            if run.strike == true { value.addAttribute(.strikethroughStyle, value: 1, range: range) }
+            if let color = run.textColor { value.addAttribute(.foregroundColor, value: NSColor(Color(rgb: color)), range: range) }
+            if let color = run.highlight { value.addAttribute(run.code ? .inlineCodeTint : .backgroundColor, value: NSColor(Color(rgb: color).opacity(0.26)), range: range) }
         }
+        if cell.runs.contains(where: \.code) { value.spaceInlineCode(in: NSRange(location: 0, length: value.length)) }
         return value
     }
 }
@@ -41,7 +57,11 @@ struct TableCellEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.drawsBackground = false; scroll.borderType = .noBorder
-        let editor = TableCellText(frame: .zero)
+        let layout = InlineCodeLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        layout.addTextContainer(container)
+        let editor = TableCellText(frame: .zero, textContainer: container)
+        editor.cellStorage.addLayoutManager(layout)
         session.register(editor)
         scroll.hasHorizontalScroller = false; scroll.hasVerticalScroller = false
         scroll.horizontalScrollElasticity = .none; scroll.verticalScrollElasticity = .none
@@ -56,7 +76,7 @@ struct TableCellEditor: NSViewRepresentable {
         editor.autoresizingMask = [.width]
         editor.textContainer?.widthTracksTextView = true
         editor.textContainer?.lineFragmentPadding = 0
-        editor.textContainerInset = NSSize(width: 8, height: 8)
+        editor.textContainerInset = TableCellTypography.inset
         editor.isContinuousSpellCheckingEnabled = false
         editor.isAutomaticSpellingCorrectionEnabled = false
         editor.enabledTextCheckingTypes = 0
@@ -70,6 +90,7 @@ struct TableCellEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? TableCellText else { return }
         view.input = self
         view.isEditable = enabled; view.isSelectable = enabled
+        if !enabled { view.closeSelectionFormatting() }
         view.setAccessibilityIdentifier("table-cell")
         view.setAccessibilityLabel("第\(position.row + 1)行第\(position.column + 1)列")
         view.refresh()
@@ -79,6 +100,7 @@ struct TableCellEditor: NSViewRepresentable {
 }
 
 final class TableCellText: NSTextView, NSTextViewDelegate {
+    let cellStorage = NSTextStorage()
     var input: TableCellEditor?
     private var rendered: DocumentTable.Cell?
     private var savedHeader: Bool?
@@ -87,7 +109,17 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
     private var editingMarkedText = false
     private var keyStartedMarked = false
 
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); focusIfRequested() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { closeSelectionFormatting() }
+        focusIfRequested()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let result = super.resignFirstResponder()
+        if result { closeSelectionFormatting() }
+        return result
+    }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsPaint = true; refresh() }
 
     func focusIfRequested() {
@@ -100,11 +132,16 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    // Leave the range-selection strip and the resize boundary to their own controls.
+    var textCursorRegion: NSRect { bounds.insetBy(dx: 8, dy: 4).intersection(visibleRect) }
+
     override func resetCursorRects() {
-        guard isEditable else { return }
-        // Leave the range-selection strip and the resize boundary to their own controls.
-        let region = bounds.insetBy(dx: 8, dy: 4).intersection(visibleRect)
-        if !region.isEmpty { addCursorRect(region, cursor: .iBeam) }
+        if isEditable, !textCursorRegion.isEmpty { addCursorRect(textCursorRegion, cursor: .iBeam) }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        guard isEditable, let input else { return }
+        input.session.pointer(at: event.locationInWindow).set()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -115,12 +152,15 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         }
         if window?.firstResponder === self { input.session.beginEditing(input.position) }
         // AppKit places the caret at the click and tracks text selection without swapping views.
+        closeSelectionFormatting()
         super.mouseDown(with: event)
+        showSelectionFormatting()
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         guard isEditable, let input else { return nil }
         if hasMarkedText() { return super.menu(for: event) }
+        closeSelectionFormatting()
         input.session.openCellMenu(at: input.position)
         return nil
     }
@@ -128,6 +168,7 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
     func textView(_ textView: NSTextView, shouldSetSpellingState value: Int, range affectedCharRange: NSRange) -> Int { 0 }
 
     override func scrollWheel(with event: NSEvent) {
+        closeSelectionFormatting()
         // A wheel over a cell should still move the table/document, not an inner editor.
         enclosingScrollView?.superview?.scrollWheel(with: event)
     }
@@ -176,6 +217,7 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
 
     func textDidChange(_ notification: Notification) { commit() }
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        closeSelectionFormatting()
         editingMarkedText = true
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
         editingMarkedText = false
@@ -195,9 +237,13 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        let closedOnEscape = event.keyCode == 53 && selectionPanel != nil
+        closeSelectionFormatting()
+        if closedOnEscape { return }
         keyStartedMarked = hasMarkedText()
         defer { keyStartedMarked = false }
         super.keyDown(with: event)
+        if event.modifierFlags.contains(.shift), (123...126).contains(event.keyCode) { showSelectionFormatting() }
     }
 
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -224,7 +270,10 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         if window?.firstResponder === self, !hasMarkedText(), event.modifierFlags.contains(.command), let input {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "z": input.undo(event.modifierFlags.contains(.shift)); return true
+            case "a": selectAll(nil); showSelectionFormatting(); return true
             case "b": apply(.bold); return true
+            case "i": apply(.italic); return true
+            case "u": apply(.underline); return true
             case "e": apply(.code); return true
             default: break
             }
@@ -232,10 +281,92 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         return super.performKeyEquivalent(with: event)
     }
 
+    private enum SelectionPage { case tools, textColor, highlight, size, link }
+    private var selectionPage: SelectionPage = .tools
+    private var selectionPanel: NSPanel?
+
+    func closeSelectionFormatting() {
+        if let selectionPanel {
+            selectionPanel.parent?.removeChildWindow(selectionPanel)
+            selectionPanel.orderOut(nil)
+        }
+        selectionPanel = nil; selectionPage = .tools
+    }
+
+    func showSelectionFormatting() {
+        let range = selectedRange()
+        guard let window, window.firstResponder === self, input?.session.cellMenu == nil,
+              isEditable, range.length > 0, !hasMarkedText() else { closeSelectionFormatting(); return }
+        let panel = selectionPanel ?? makeEditorPanel(in: window)
+        selectionPanel = panel
+        panel.appearance = effectiveAppearance
+        let content: AnyView
+        switch selectionPage {
+        case .tools:
+            content = AnyView(TableSelectionTools(apply: { [weak self] in self?.apply($0) }, more: { [weak self] page in
+                self?.selectionPage = page; self?.showSelectionFormatting()
+            }))
+        case .size:
+            content = AnyView(ActionMenu(heading: "字号", width: 128) {
+                Button { [weak self] in self?.apply(.fontSize(nil)) } label: {
+                    ActionMenuRow(title: "默认", icon: "arrow.counterclockwise")
+                }.buttonStyle(QuietButton())
+                ForEach([11, 13, 15, 17, 20, 24], id: \.self) { size in
+                    Button { [weak self] in self?.apply(.fontSize(size)) } label: {
+                        ActionMenuRow(title: "\(size) pt", icon: "textformat")
+                    }.buttonStyle(QuietButton())
+                }
+            }.clipShape(RoundedRectangle(cornerRadius: Corners.popover)))
+        case .textColor, .highlight:
+            let highlight = selectionPage == .highlight
+            content = AnyView(InlineColorChoices(title: highlight ? "高亮颜色" : "文字颜色") { [weak self] rgb in
+                self?.apply(highlight ? .highlight(rgb) : .textColor(rgb))
+            })
+        case .link:
+            let url = NSPasteboard.general.string(forType: .string).flatMap(DocumentEmbed.webURL)
+            content = AnyView(ActionMenu(heading: "链接", width: 176) {
+                Button { [weak self] in self?.apply(.link(url)) } label: {
+                    ActionMenuRow(title: "使用剪贴板链接", icon: "link")
+                }.buttonStyle(QuietButton()).disabled(url == nil)
+                Button { [weak self] in self?.apply(.link(nil)) } label: {
+                    ActionMenuRow(title: "移除链接", icon: "xmark")
+                }.buttonStyle(QuietButton())
+            }.clipShape(RoundedRectangle(cornerRadius: Corners.popover)))
+        }
+        installSelectionPanel(panel, content: content, anchor: firstRect(forCharacterRange: range, actualRange: nil), in: window)
+    }
+
+    private struct TableSelectionTools: View {
+        let apply: (DocumentTable.Cell.Format) -> Void
+        let more: (SelectionPage) -> Void
+        var body: some View {
+            VStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    InlineStyleButton(glyph: "Aa", label: "字号") { more(.size) }
+                    IconButton(icon: "bold", label: "粗体 ⌘B") { apply(.bold) }
+                    IconButton(icon: "italic", label: "斜体 ⌘I") { apply(.italic) }
+                    IconButton(icon: "underline", label: "下划线 ⌘U") { apply(.underline) }
+                    InlineStyleButton(glyph: "T×", label: "清除格式") { apply(.clear) }
+                }
+                HStack(spacing: 4) {
+                    IconButton(icon: "link", label: "链接") { more(.link) }
+                    IconButton(icon: "strikethrough", label: "删除线") { apply(.strike) }
+                    IconButton(icon: "chevron.left.forwardslash.chevron.right", label: "行内代码 ⌘E") { apply(.code) }
+                    InlineStyleButton(glyph: "A", label: "文字颜色", underlined: true) { more(.textColor) }
+                    IconButton(icon: "highlighter", label: "高亮颜色") { more(.highlight) }
+                }
+            }.padding(4)
+                .background(Color.menuSurface, in: RoundedRectangle(cornerRadius: Corners.popover))
+                .overlay(RoundedRectangle(cornerRadius: Corners.popover).strokeBorder(Color.menuBorder).allowsHitTesting(false))
+        }
+    }
+
     func apply(_ format: DocumentTable.Cell.Format) {
         guard let input, !hasMarkedText(), var cell = rendered else { return }
         let range = selectedRange()
         cell.format(format, at: range.length > 0 ? range : NSRange(location: 0, length: cell.text.utf16.count))
-        if input.onChange(cell) { paint(cell, input: input) }
+        if cell != rendered, input.onChange(cell) { paint(cell, input: input) }
+        if range.length > 0 { selectionPage = .tools; showSelectionFormatting() }
+        else { closeSelectionFormatting() }
     }
 }

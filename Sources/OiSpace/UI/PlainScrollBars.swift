@@ -3,13 +3,14 @@ import SwiftUI
 
 extension View {
     /// Use the native scroll engine with floating, trackless thumbs.
-    func plainScrollBars(_ axes: Axis.Set) -> some View {
-        modifier(PlainScrollBars(axes: axes))
+    func plainScrollBars(_ axes: Axis.Set, horizontalGutter: CGFloat = 0) -> some View {
+        modifier(PlainScrollBars(axes: axes, horizontalGutter: horizontalGutter))
     }
 }
 
 private struct PlainScrollBars: ViewModifier {
     let axes: Axis.Set
+    let horizontalGutter: CGFloat
     @State private var position = ScrollPosition()
     @State private var viewport = Viewport()
     private struct Viewport: Equatable {
@@ -30,6 +31,7 @@ private struct PlainScrollBars: ViewModifier {
                                 offset: CGPoint(x: geometry.contentOffset.x + inset.leading,
                                                 y: geometry.contentOffset.y + inset.top))
             } action: { _, current in viewport = current }
+            .padding(.bottom, horizontalGutter)
             .overlay(alignment: .bottomLeading) {
                 if axes.contains(.horizontal), viewport.content.width > viewport.viewport.width + 1 {
                     FloatingThumb(axis: .horizontal, length: viewport.viewport.width - 16,

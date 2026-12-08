@@ -126,7 +126,7 @@ public enum MarkdownDocument {
     private static func tableCell(_ cell: DocumentTable.Cell) -> String {
         let content = cell.text as NSString
         var result = "", offset = 0
-        func append(_ text: String, bold: Bool = false, code: Bool = false, link: URL? = nil) {
+        func append(_ text: String, bold: Bool = false, italic: Bool = false, strike: Bool = false, code: Bool = false, link: URL? = nil) {
             let block = Block(text.components(separatedBy: .newlines).joined(separator: " "))
             if code {
                 let fence = String(repeating: "`", count: (block.text.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0) + 1)
@@ -136,13 +136,15 @@ public enum MarkdownDocument {
             } else {
                 var body = inline(block)
                 if bold, !body.isEmpty { body = "**" + body + "**" }
+                if italic, !body.isEmpty { body = "*" + body + "*" }
+                if strike, !body.isEmpty { body = "~~" + body + "~~" }
                 result += link.map { "[\(body)](<\($0.absoluteString)>)" } ?? body
             }
         }
         for run in cell.runs where run.start >= 0 && run.start >= offset && run.start < content.length && run.length > 0 {
             append(content.substring(with: NSRange(location: offset, length: run.start - offset)))
             let length = min(run.length, content.length - run.start)
-            append(content.substring(with: NSRange(location: run.start, length: length)), bold: run.bold, code: run.code, link: run.link)
+            append(content.substring(with: NSRange(location: run.start, length: length)), bold: run.bold, italic: run.italic == true, strike: run.strike == true, code: run.code, link: run.link)
             offset = run.start + length
         }
         if offset < content.length { append(content.substring(from: offset)) }
@@ -152,7 +154,7 @@ public enum MarkdownDocument {
     private static func inline(_ block: Block) -> String {
         let text = block.text
         let styles = block.styles ?? []
-        let formats = Block.Format.allCases.filter { $0 != .underline }
+        let formats: [Block.Format] = [.bold, .italic, .strike, .inlineCode]
         var current: [Block.Format] = [], output = "", offset = 0
         for ch in text {
             let active = formats.filter { format in styles.contains { $0.format == format && offset >= $0.start && offset < $0.start + $0.length } }
@@ -170,6 +172,6 @@ public enum MarkdownDocument {
     }
 
     private static func delimiter(_ format: Block.Format) -> String {
-        switch format { case .bold: "**"; case .italic: "*"; case .strike: "~~"; case .inlineCode: "`"; case .underline: "" }
+        switch format { case .bold: "**"; case .italic: "*"; case .strike: "~~"; case .inlineCode: "`"; case .underline, .textColor, .highlight: "" }
     }
 }

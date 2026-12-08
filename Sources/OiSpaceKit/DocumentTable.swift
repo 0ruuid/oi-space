@@ -14,11 +14,17 @@ public struct DocumentTable: Codable, Equatable, Sendable {
         public var alignment: Alignment?
         public var color: UInt32?
         public struct Run: Codable, Equatable, Sendable {
-            public let start: Int
-            public let length: Int
+            public var start: Int
+            public var length: Int
             public var bold: Bool
             public var code: Bool
             public var link: URL?
+            public var italic: Bool?
+            public var underline: Bool?
+            public var strike: Bool?
+            public var textColor: UInt32?
+            public var highlight: UInt32?
+            public var fontSize: Int?
             public init(start: Int, length: Int, bold: Bool, code: Bool, link: URL?) {
                 self.start = start; self.length = length; self.bold = bold; self.code = code; self.link = link
             }
@@ -148,7 +154,9 @@ public struct DocumentTable: Codable, Equatable, Sendable {
 }
 
 extension DocumentTable.Cell {
-    public enum Format: Sendable { case bold, code, link(URL?) }
+    public enum Format: Sendable {
+        case bold, italic, underline, strike, code, link(URL?), textColor(UInt32?), highlight(UInt32?), fontSize(Int?), clear
+    }
 
     public mutating func replaceText(_ new: String) {
         if runs.isEmpty { text = new; return }
@@ -160,11 +168,12 @@ extension DocumentTable.Cell {
         let delta = new.utf16.count - text.utf16.count
         runs = boundedRuns.compactMap { run in
             let lower = run.start, upper = run.start + run.length
+            var next = run
             if upper <= start { return run }
-            if lower >= end { return Run(start: lower + delta, length: run.length, bold: run.bold, code: run.code, link: run.link) }
-            let a = min(start, lower), b = upper > end ? upper + delta : start
-            guard b > a else { return nil }
-            return Run(start: a, length: b - a, bold: run.bold, code: run.code, link: run.link)
+            if lower >= end { next.start += delta; return next }
+            next.start = min(start, lower)
+            next.length = (upper > end ? upper + delta : start) - next.start
+            return next.length > 0 ? next : nil
         }
         text = new
     }
@@ -173,32 +182,51 @@ extension DocumentTable.Cell {
         let size = text.utf16.count
         return runs.compactMap { run in
             guard run.start >= 0, run.start < size, run.length > 0 else { return nil }
-            return Run(start: run.start, length: min(run.length, size - run.start), bold: run.bold, code: run.code, link: run.link)
+            var next = run; next.length = min(run.length, size - run.start)
+            return next
         }
     }
 
     public mutating func format(_ format: Format, at range: NSRange) {
         let size = text.utf16.count
-        guard range.location < size, range.length > 0 else { return }
+        guard range.location >= 0, range.location < size, range.length > 0 else { return }
         let end = range.location + min(range.length, size - range.location)
         let validRuns = boundedRuns
         let points = Set([0, size, range.location, end] + validRuns.flatMap { [$0.start, $0.start + $0.length] }).sorted()
-        let segments = zip(points, points.dropFirst()).filter { $0 >= 0 && $1 <= size && $0 < $1 }
-        let shouldEnable = !segments.filter { $0 >= range.location && $1 <= end }.allSatisfy { a, _ in
-            guard let run = validRuns.first(where: { $0.start <= a && a < $0.start + $0.length }) else { return false }
-            switch format { case .bold: return run.bold; case .code: return run.code; case .link: return run.link != nil }
+        let segments = zip(points, points.dropFirst()).map { lower, upper -> Run in
+            var segment = validRuns.first { $0.start <= lower && lower < $0.start + $0.length }
+                ?? Run(start: lower, length: upper - lower, bold: false, code: false, link: nil)
+            segment.start = lower; segment.length = upper - lower
+            return segment
         }
-        runs = segments.compactMap { lower, upper in
-            let old = validRuns.first { $0.start <= lower && lower < $0.start + $0.length }
-            var next = Run(start: lower, length: upper - lower, bold: old?.bold ?? false, code: old?.code ?? false, link: old?.link)
-            if lower >= range.location && upper <= end {
+        let shouldEnable = !segments.filter { $0.start >= range.location && $0.start + $0.length <= end }.allSatisfy { run in
+            switch format {
+            case .bold: run.bold
+            case .italic: run.italic == true
+            case .underline: run.underline == true
+            case .strike: run.strike == true
+            case .code: run.code
+            default: false
+            }
+        }
+        runs = segments.compactMap { segment in
+            var next = segment
+            if next.start >= range.location && next.start + next.length <= end {
                 switch format {
                 case .bold: next.bold = shouldEnable
+                case .italic: next.italic = shouldEnable ? true : nil
+                case .underline: next.underline = shouldEnable ? true : nil
+                case .strike: next.strike = shouldEnable ? true : nil
                 case .code: next.code = shouldEnable
                 case .link(let url): next.link = url
+                case .textColor(let rgb): next.textColor = rgb
+                case .highlight(let rgb): next.highlight = rgb
+                case .fontSize(let size): next.fontSize = size.map { min(32, max(10, $0)) }
+                case .clear: return nil
                 }
             }
-            return next.bold || next.code || next.link != nil ? next : nil
+            return next.bold || next.code || next.link != nil || next.italic == true || next.underline == true || next.strike == true ||
+                next.textColor != nil || next.highlight != nil || next.fontSize != nil ? next : nil
         }
     }
 }

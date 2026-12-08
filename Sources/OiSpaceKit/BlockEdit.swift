@@ -26,7 +26,7 @@ public enum BlockEdit {
         if parts.count == 1, !input.isEmpty, start.offset > 0 {
             let shared = (blocks[start.index].styles ?? []).filter {
                 $0.start < start.offset && $0.start + $0.length >= start.offset
-            }.map { Block.InlineStyle(start: start.offset, length: input.utf16.count, format: $0.format) }
+            }.map { Block.InlineStyle(start: start.offset, length: input.utf16.count, format: $0.format, rgb: $0.rgb) }
             result[0].styles = (result[0].styles ?? []) + shared
         }
         result[last].styles = (result[last].styles ?? []) + trailing
@@ -67,7 +67,7 @@ public enum BlockEdit {
         (block.styles ?? []).compactMap { style in
             let a = max(style.start, from), b = min(style.start + style.length, to)
             guard b > a else { return nil }
-            return .init(start: a - from + shiftedTo, length: b - a, format: style.format)
+            return .init(start: a - from + shiftedTo, length: b - a, format: style.format, rgb: style.rgb)
         }
     }
 
@@ -98,7 +98,7 @@ public enum BlockEdit {
                 let end = next[index].text.utf16.count
                 next[index].styles = styles.compactMap { style in
                     guard style.start < end else { return nil }
-                    return .init(start: style.start, length: min(style.length, end - style.start), format: style.format)
+                    return .init(start: style.start, length: min(style.length, end - style.start), format: style.format, rgb: style.rgb)
                 }
             }
         }
@@ -118,8 +118,12 @@ public enum BlockEdit {
         }
         var next = blocks
         next.remove(at: position.index)
-        let before = next.indices.reversed().first { $0 < position.index && !next[$0].kind.isAtomic && next[$0].kind != .divider }
-        let after = next.indices.first { $0 >= position.index && !next[$0].kind.isAtomic && next[$0].kind != .divider }
+        // Do not jump over a media block to find text elsewhere after removing this gap.
+        func editable(_ index: Int) -> Int? {
+            guard next.indices.contains(index), !next[index].kind.isAtomic, next[index].kind != .divider else { return nil }
+            return index
+        }
+        let before = editable(position.index - 1), after = editable(position.index)
         let preferred = backwards ? before ?? after : after ?? before
         guard let destination = preferred else { return deleteBlock(in: blocks, at: position.index) }
         let start = next.prefix(destination).reduce(0) { $0 + $1.text.utf16.count + 1 }

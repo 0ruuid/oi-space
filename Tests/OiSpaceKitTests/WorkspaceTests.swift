@@ -452,7 +452,11 @@ import Testing
     let afterMedia = try #require(BlockEdit.deleteEmptyBlock(in: [image, empty, next], at: NSRange(location: 2, length: 0), backwards: true))
     #expect(afterMedia.blocks == [image, next] && afterMedia.caret == 2)
     let between = try #require(BlockEdit.deleteEmptyBlock(in: [image, empty, table], at: NSRange(location: 2, length: 0), backwards: true))
-    #expect(between.blocks == [image, table])
+    #expect(between.blocks == [image, table] && between.caret == 2)
+    let distant = Block("前面的段落😀")
+    let afterTable = distant.text.utf16.count + 3
+    let tail = try #require(BlockEdit.deleteEmptyBlock(in: [distant, table, empty], at: NSRange(location: afterTable, length: 0), backwards: true))
+    #expect(tail.blocks == [distant, table] && tail.caret == afterTable - 1)
     let start = try #require(BlockEdit.deleteEmptyBlock(in: [empty, next], at: NSRange(location: 0, length: 0), backwards: true))
     #expect(start.blocks == [next] && start.caret == 0)
     let previous = Block("前文😀", kind: .quote)
@@ -461,4 +465,35 @@ import Testing
     #expect(BlockEdit.deleteEmptyBlock(in: [empty], at: NSRange(location: 0, length: 0), backwards: true) == nil)
     #expect(BlockEdit.deleteEmptyBlock(in: [image], at: NSRange(location: 0, length: 0), backwards: true) == nil)
     #expect(BlockEdit.deleteEmptyBlock(in: [next], at: NSRange(location: 0, length: 0), backwards: true) == nil)
+}
+
+@Test func cellRichStylesSurviveEditingAndLegacyDecoding() throws {
+    let legacy = Data(#"{"text":"AB","runs":[{"start":0,"length":2,"bold":true,"code":false}]}"#.utf8)
+    var cell = try JSONDecoder().decode(DocumentTable.Cell.self, from: legacy)
+    let first = NSRange(location: 0, length: 1)
+    cell.format(.italic, at: first)
+    cell.format(.underline, at: first)
+    cell.format(.strike, at: first)
+    cell.format(.fontSize(20), at: first)
+    cell.format(.textColor(0xAC4C3A), at: first)
+    cell.format(.highlight(0xDFAB31), at: first)
+    let colored = try #require(cell.runs.first)
+    #expect(colored.bold && colored.italic == true && colored.underline == true && colored.strike == true)
+    #expect(colored.fontSize == 20 && colored.textColor == 0xAC4C3A && colored.highlight == 0xDFAB31)
+    #expect(try JSONDecoder().decode(DocumentTable.Cell.self, from: JSONEncoder().encode(cell)) == cell)
+    cell.replaceText("😀AB")
+    #expect(cell.runs.first?.start == 2 && cell.runs.first?.textColor == colored.textColor)
+    cell.format(.clear, at: NSRange(location: 2, length: 1))
+    #expect(cell.runs.count == 1 && cell.runs.first?.start == 3 && cell.runs.first?.bold == true)
+}
+
+@Test func paragraphColorsTrackRangesAndDoNotBreakMarkdown() throws {
+    var block = Block("a代码z")
+    block.styles = [.init(start: 1, length: 2, format: .inlineCode),
+                    .init(start: 1, length: 2, format: .textColor, rgb: 0xAC4C3A)]
+    let edited = BlockEdit.replace([block], range: NSRange(location: 0, length: 0), with: "😀")
+    #expect(edited.first?.styles?.first(where: { $0.format == .textColor })?.start == 3)
+    #expect(edited.first?.styles?.first(where: { $0.format == .textColor })?.rgb == 0xAC4C3A)
+    #expect(MarkdownDocument.source(edited).contains("`代码`"))
+    #expect(try JSONDecoder().decode([Block].self, from: JSONEncoder().encode(edited)) == edited)
 }

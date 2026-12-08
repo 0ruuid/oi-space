@@ -8,10 +8,14 @@ import OiSpaceKit
     var anchor: DocumentTable.Position?
     var editing = false
     var needsFocus = false
+    private(set) var revealRequest: DocumentTable.Position?
     var cellMenu: DocumentTable.Position?
     var settingsVisible = false
     @ObservationIgnored weak var editor: TableCellText?
+    @ObservationIgnored weak var resizingBoundary: TablePointer.Region?
+    @ObservationIgnored private let pointers = NSHashTable<TablePointer.Region>.weakObjects()
     @ObservationIgnored private let mountedCells = NSHashTable<TableCellText>.weakObjects()
+    @ObservationIgnored private var measured: (table: DocumentTable, widths: [CGFloat], rows: DocumentTableView.Rows)?
     @ObservationIgnored var save: (DocumentTable, String) -> Bool = { _, _ in false }
     @ObservationIgnored var exit: () -> Void = {}
     @ObservationIgnored var undo: (Bool) -> Void = { _ in }
@@ -19,7 +23,35 @@ import OiSpaceKit
 
     init(_ table: DocumentTable) { self.table = table }
 
+    func rowLayout(for table: DocumentTable, widths: [CGFloat]) -> DocumentTableView.Rows {
+        if let measured, measured.widths == widths, measured.table == table { return measured.rows }
+        let rows = DocumentTableView.rows(table, widths: widths)
+        measured = (table, widths, rows)
+        return rows
+    }
+
     func register(_ editor: TableCellText) { mountedCells.add(editor) }
+    func register(_ region: TablePointer.Region) { pointers.add(region) }
+    func unregister(_ region: TablePointer.Region) { pointers.remove(region) }
+
+    func pointer(at point: NSPoint) -> NSCursor {
+        if resizingBoundary != nil { return .resizeLeftRight }
+        let hits = pointers.allObjects.compactMap { region -> NSCursor? in
+            guard let cursor = region.cursor, region.window != nil, !region.isHiddenOrHasHiddenAncestor,
+                  region.cursorRegion.contains(region.convert(point, from: nil)) else { return nil }
+            return cursor
+        }
+        for pointer in [NSCursor.resizeLeftRight, .closedHand, .openHand, .pointingHand, .arrow] {
+            if hits.contains(where: { $0 === pointer }) { return pointer }
+        }
+        let overText = mountedCells.allObjects.contains { cell in
+            cell.window != nil && cell.isEditable && !cell.isHiddenOrHasHiddenAncestor &&
+                cell.textCursorRegion.contains(cell.convert(point, from: nil))
+        }
+        return overText ? .iBeam : .arrow
+    }
+
+    func consumeRevealRequest() { revealRequest = nil }
 
     func sync(_ value: DocumentTable) {
         if table != value { table = value }
@@ -37,11 +69,12 @@ import OiSpaceKit
         return true
     }
 
-    func select(_ cell: DocumentTable.Position, extend: Bool = false, edit: Bool = true) {
+    func select(_ cell: DocumentTable.Position, extend: Bool = false, edit: Bool = true, reveal: Bool = false) {
         guard table.contains(cell), editor?.hasMarkedText() != true else { return }
         if !extend { anchor = cell }
         else if anchor == nil { anchor = selected ?? cell }
         selected = cell
+        revealRequest = reveal ? cell : nil
         editing = edit && !extend
         needsFocus = editing
         if editing {
@@ -69,7 +102,7 @@ import OiSpaceKit
     }
 
     func clearSelection() {
-        editing = false; needsFocus = false; selected = nil; anchor = nil; cellMenu = nil; settingsVisible = false
+        editing = false; needsFocus = false; selected = nil; anchor = nil; revealRequest = nil; cellMenu = nil; settingsVisible = false
     }
 
     func moveDown() {
@@ -78,7 +111,7 @@ import OiSpaceKit
         if next == table.rows.count {
             guard next < DocumentTable.rowLimit, change("添加表格行", { $0.insertRow(at: next) }) else { return }
         }
-        select(.init(row: next, column: selected.column))
+        select(.init(row: next, column: selected.column), reveal: true)
     }
 
     var range: (rows: ClosedRange<Int>, columns: ClosedRange<Int>)? {
@@ -95,7 +128,7 @@ import OiSpaceKit
         if index >= table.rows.count * width {
             guard table.rows.count < DocumentTable.rowLimit, change("添加表格行", { $0.insertRow(at: $0.rows.count) }) else { exit(); return }
         }
-        select(.init(row: index / width, column: index % width))
+        select(.init(row: index / width, column: index % width), reveal: true)
     }
 
     func paste(_ values: [[String]]) -> Bool {
@@ -135,21 +168,54 @@ struct DocumentTableView: View {
     private enum CellPanel { case actions, color, alignment }
     @State private var cellPanel: CellPanel = .actions
     @State private var axisMenu: AxisMenu?
-    @State private var editingColumnAlignment = false
     @State private var addLink = false
     @State private var link = ""
     @Namespace private var gridCoordinates
 
-    private enum AxisMenu: Equatable { case row(Int), column(Int) }
+    private enum AxisMenu: Equatable { case row(UUID), column(UUID) }
     private struct StructureDrag { let source: AxisMenu; let target: Int }
-    private struct Resize { let index: Int; let row: Int; let start: CGFloat; var width: CGFloat; let widths: [CGFloat] }
-    static let rowHeight: CGFloat = 36
+    private struct Resize { let index: Int; let start: CGFloat; var width: CGFloat; let widths: [CGFloat] }
+    private static let minimumRowHeight: CGFloat = 36
     static let sideGutter: CGFloat = 24
     private static let topGutter: CGFloat = 24
     private static let bottomGutter: CGFloat = 20
-    static let visibleRows = 12
-    static func height(_ table: DocumentTable) -> CGFloat {
-        topGutter + CGFloat(min(visibleRows, table.rows.count)) * rowHeight + bottomGutter
+    private static let scrollLane: CGFloat = 12
+    private static let resizeTarget: CGFloat = 12
+    private static let minimumViewport: CGFloat = 12 * minimumRowHeight
+    private static let maximumViewport: CGFloat = 576
+
+    @MainActor struct Rows {
+        let heights: [CGFloat]
+        let viewport: CGFloat
+        let contentHeight: CGFloat
+        var scrollsVertically: Bool { contentHeight > viewport }
+        var height: CGFloat { topGutter + viewport + bottomGutter + scrollLane }
+    }
+
+    static func rows(_ table: DocumentTable, widths: [CGFloat]) -> Rows {
+        let heights = table.rows.enumerated().map { row, value in
+            value.cells.enumerated().reduce(minimumRowHeight) { height, pair in
+                let (column, cell) = pair
+                guard !cell.text.isEmpty else { return height }
+                let header = (row == 0 && table.headerRow) || (column == 0 && table.headerColumn)
+                return max(height, TableCellTypography.height(cell, width: widths[column], header: header,
+                                                              alignment: cell.alignment ?? table.columns[column].alignment))
+            }
+        }
+        let contentHeight = heights.reduce(0, +)
+        return Rows(heights: heights, viewport: min(contentHeight, maximumViewport, max(minimumViewport, heights.max() ?? 0)), contentHeight: contentHeight)
+    }
+
+    static func isBlankFooter(_ point: NSPoint, in frame: NSRect, table: DocumentTable) -> Bool {
+        guard frame.contains(point), point.y >= frame.maxY - bottomGutter - scrollLane else { return false }
+        let overflowing = needsHorizontalScroll(fittedWidths(table, in: frame.width), in: frame.width)
+        let top = frame.maxY - bottomGutter - (overflowing ? 0 : scrollLane)
+        let addRow = point.y < top + bottomGutter && abs(point.x - frame.midX) <= sideGutter / 2
+        return point.y >= top && !addRow
+    }
+
+    private static func needsHorizontalScroll(_ widths: [CGFloat], in available: CGFloat) -> Bool {
+        widths.reduce(0, +) + 2 * sideGutter > available + 1
     }
 
     private var table: DocumentTable { session.table }
@@ -158,32 +224,45 @@ struct DocumentTableView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let widths = columnWidths(geometry.size.width)
-            let axes: Axis.Set = table.rows.count > Self.visibleRows ? [.horizontal, .vertical] : .horizontal
-            ScrollViewReader { proxy in
-                ScrollView(axes) { grid(widths) }
-                    .plainScrollBars(axes)
-                    .onChange(of: session.selected) { _, value in
-                        if rangeOrigin == nil, let value { proxy.scrollTo(value) }
+            let snapshot = session.table
+            let widths = columnWidths(geometry.size.width, table: snapshot)
+            let overflows = Self.needsHorizontalScroll(widths, in: geometry.size.width)
+            // Width changes reflow cell text as soon as the resize gesture finishes.
+            let rows = session.rowLayout(for: snapshot, widths: Self.fittedWidths(snapshot, in: geometry.size.width))
+            let axes: Axis.Set = rows.scrollsVertically ? [.horizontal, .vertical] : .horizontal
+            VStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ScrollView(axes) { grid(widths, rows: rows, table: snapshot) }
+                            .plainScrollBars(axes, horizontalGutter: overflows ? Self.scrollLane : 0)
+                            .onChange(of: session.revealRequest) { _, value in
+                                guard let value else { return }
+                                proxy.scrollTo(value)
+                                session.consumeRevealRequest()
+                            }
                     }
-            }
-            .overlay(alignment: .topTrailing) {
-                if interactive {
-                    Button { session.settingsVisible = true } label: {
-                        Image(systemName: "slider.horizontal.3").font(.system(size: 12))
-                            .frame(width: 24, height: Self.topGutter).contentShape(Rectangle())
-                    }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
-                        .background(TablePointer(cursor: .pointingHand))
-                        .help("表格设置").accessibilityLabel("表格设置")
-                        .popover(isPresented: Binding(get: { session.settingsVisible }, set: { session.settingsVisible = $0 }), arrowEdge: .top) { settingsMenu }
+                    VStack(spacing: 0) {
+                        Button { session.settingsVisible = true } label: {
+                            Image(systemName: "slider.horizontal.3").font(.system(size: 12))
+                                .frame(width: Self.sideGutter, height: Self.topGutter).contentShape(Rectangle())
+                        }.buttonStyle(QuietButton(showsPointer: false)).foregroundStyle(Color.sub)
+                            .background(TablePointer(cursor: interactive ? .pointingHand : nil, session: session))
+                            .help("表格设置").accessibilityLabel("表格设置")
+                            .popover(isPresented: Binding(get: { session.settingsVisible }, set: { session.settingsVisible = $0 }), arrowEdge: .top) { settingsMenu }
+                            .opacity(interactive ? 1 : 0).allowsHitTesting(interactive).accessibilityHidden(!interactive)
+                        edgeAdd(isRow: false).frame(width: Self.sideGutter, height: Self.minimumRowHeight, alignment: .center)
+                    }
                 }
+                edgeAdd(isRow: true)
+                    .frame(height: Self.bottomGutter)
+                    .padding(.bottom, overflows ? 0 : Self.scrollLane)
             }
         }
         .onHover { inside in hover = inside; if !inside { hoveredCell = nil } }
-        .onChange(of: enabled) { _, enabled in if !enabled { session.clearSelection(); axisMenu = nil } }
+        .onChange(of: enabled) { _, enabled in if !enabled { session.clearSelection(); axisMenu = nil; resize = nil } }
         .onChange(of: session.cellMenu) { _, _ in cellPanel = .actions }
         .onChange(of: dragging) { _, active in
-            if !active { drag = nil; resize = nil; rangeOrigin = nil }
+            if !active { drag = nil; rangeOrigin = nil }
         }
         .alert("单元格链接", isPresented: $addLink) {
             TextField("网址", text: $link)
@@ -193,8 +272,14 @@ struct DocumentTableView: View {
         }
     }
 
-    private func columnWidths(_ available: CGFloat) -> [CGFloat] {
-        if let resize { return resize.widths.enumerated().map { $0.offset == resize.index ? resize.width : $0.element } }
+    private func columnWidths(_ available: CGFloat, table: DocumentTable) -> [CGFloat] {
+        if let resize, resize.widths.count == table.columns.count {
+            return resize.widths.enumerated().map { $0.offset == resize.index ? resize.width : $0.element }
+        }
+        return Self.fittedWidths(table, in: available)
+    }
+
+    static func fittedWidths(_ table: DocumentTable, in available: CGFloat) -> [CGFloat] {
         let fixed = table.columns.reduce(0.0) { $0 + $1.width }
         let flexible = CGFloat(max(1, table.columns.filter { $0.width == 0 }.count))
         let auto = min(720, max(96, floor((available - 2 * Self.sideGutter - fixed) / flexible)))
@@ -203,53 +288,66 @@ struct DocumentTableView: View {
         }
     }
 
-    private func grid(_ widths: [CGFloat]) -> some View {
+    private func grid(_ widths: [CGFloat], rows: Rows, table: DocumentTable) -> some View {
         let width = widths.reduce(0, +)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 Color.clear.frame(width: Self.sideGutter)
-                ForEach(table.columns.indices, id: \.self) { index in
-                    handle(.column(index), widths: widths, visible: hotCell?.column == index)
+                ForEach(Array(table.columns.enumerated()), id: \.element.id) { index, column in
+                    handle(.column(column.id), index: index, widths: widths, rows: rows, visible: hotCell?.column == index)
                         .frame(width: widths[index], height: Self.topGutter)
                         .onHover { if $0 { noteHover(column: index) } }
                 }
             }
-            HStack(alignment: .top, spacing: 0) {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(table.rows.enumerated()), id: \.element.id) { y, row in
+            LazyVStack(spacing: 0) {
+                ForEach(Array(table.rows.enumerated()), id: \.element.id) { y, row in
+                    HStack(spacing: 0) {
+                        handle(.row(row.id), index: y, widths: widths, rows: rows, visible: hotCell?.row == y)
+                            .frame(width: Self.sideGutter, height: rows.heights[y])
+                            .onHover { if $0 { noteHover(row: y) } }
                         HStack(spacing: 0) {
-                            handle(.row(y), widths: widths, visible: hotCell?.row == y)
-                                .frame(width: Self.sideGutter, height: Self.rowHeight)
-                                .onHover { if $0 { noteHover(row: y) } }
-                            HStack(spacing: 0) {
-                                ForEach(Array(table.columns.enumerated()), id: \.element.id) { x, _ in
-                                    // The editor and its text layout stay mounted when the cell gains focus.
-                                    cell(row.cells[x], at: .init(row: y, column: x), widths: widths)
-                                        .id(DocumentTable.Position(row: y, column: x))
-                                }
-                            }.background(Color.page)
-                            .overlay { if y == 0 { Rectangle().fill(Color.rule).frame(height: 1).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false) } }
-                        }
+                            ForEach(Array(table.columns.enumerated()), id: \.element.id) { x, _ in
+                                // The editor and its text layout stay mounted when the cell gains focus.
+                                cell(row.cells[x], at: .init(row: y, column: x), widths: widths, rows: rows, table: table)
+                                    .id(DocumentTable.Position(row: y, column: x))
+                            }
+                        }.background(Color.page)
+                        .overlay { if y == 0 { Rectangle().fill(Color.rule).frame(height: 1).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false) } }
                     }
-                }.frame(width: width + Self.sideGutter)
-                edgeAdd(isRow: false).frame(width: Self.sideGutter, height: Self.rowHeight)
-            }
-            edgeAdd(isRow: true).frame(width: width, height: Self.bottomGutter).padding(.leading, Self.sideGutter)
-        }.coordinateSpace(name: gridCoordinates)
+                }
+            }.frame(width: width + Self.sideGutter)
+        }
+        .overlay(alignment: .topLeading) {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: Self.sideGutter).allowsHitTesting(false)
+                ForEach(Array(table.columns.enumerated()), id: \.element.id) { index, _ in
+                    resizeHandle(index, widths: widths)
+                        .offset(x: index == widths.count - 1 ? 0 : Self.resizeTarget / 2) // grid: ok center hit area on the column edge
+                        .frame(width: widths[index], alignment: .trailing)
+                }
+            }.padding(.top, Self.topGutter)
+        }
+        .coordinateSpace(name: gridCoordinates)
     }
 
-    private func cell(_ value: DocumentTable.Cell, at point: DocumentTable.Position, widths: [CGFloat]) -> some View {
+    private func cell(_ value: DocumentTable.Cell, at point: DocumentTable.Position, widths: [CGFloat], rows: Rows, table: DocumentTable) -> some View {
         let header = (point.row == 0 && table.headerRow) || (point.column == 0 && table.headerColumn)
-        let alignment = value.alignment ?? table.columns[point.column].alignment
+        let rowID = table.rows[point.row].id
+        let column = table.columns[point.column]
+        let alignment = value.alignment ?? column.alignment
         let selected = session.range.map { $0.rows.contains(point.row) && $0.columns.contains(point.column) } ?? false
         let editing = session.editing && session.selected == point
         let fill: Color = value.color.map { Color(rgb: $0).opacity(0.22) }
             ?? (header ? .shell : table.style == .striped && point.row % 2 == 1 ? .shell.opacity(0.55) : .clear)
         return TableCellEditor(cell: value, header: header, alignment: alignment, position: point, session: session, onChange: { new in
-            session.change("编辑单元格") { if $0.contains(point) { $0.rows[point.row].cells[point.column] = new } }
+            session.change("编辑单元格") {
+                guard $0.contains(point), $0.rows[point.row].id == rowID,
+                      $0.columns[point.column].id == column.id else { return }
+                $0.rows[point.row].cells[point.column] = new
+            }
         }, move: session.move, exit: session.stopEditing, pasteGrid: session.paste, undo: session.undo)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .frame(width: widths[point.column], height: Self.rowHeight)
+            .frame(width: widths[point.column], height: rows.heights[point.row])
             .background {
                 Rectangle().fill(fill)
                 if selected { Rectangle().fill(editing ? Color.picked.opacity(0.64) : Color.tintBlue.opacity(0.82)) }
@@ -261,22 +359,17 @@ struct DocumentTableView: View {
             .overlay(alignment: .trailing) {
                 if point.column == widths.count - 1 { Rectangle().fill(Color.rule).frame(width: 1).allowsHitTesting(false) }
             }
-            .overlay(alignment: .trailing) {
-                if interactive && (hotCell == point || resize?.index == point.column && resize?.row == point.row) {
-                    resizeHandle(point, widths: widths)
-                }
-            }
             .overlay(alignment: .bottom) {
                 if interactive {
                     Color.clear.frame(height: 4).contentShape(Rectangle())
-                        .background(TablePointer(cursor: .arrow))
+                        .background(TablePointer(cursor: .arrow, session: session))
                         .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(gridCoordinates))
                             .updating($dragging) { _, active, _ in active = true }
                             .onChanged { drag in
                                 if rangeOrigin == nil {
                                     rangeOrigin = point; session.select(point, edit: false)
                                 }
-                                session.select(position(at: drag.location, widths: widths), extend: true, edit: false)
+                                session.select(position(at: drag.location, widths: widths, rows: rows), extend: true, edit: false)
                             }.onEnded { _ in rangeOrigin = nil })
                         .accessibilityHidden(true)
                 }
@@ -310,18 +403,18 @@ struct DocumentTableView: View {
             }
         } label: {
             Image(systemName: "plus").font(.system(size: 10, weight: .medium))
-                .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-        }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
-            .background(TablePointer(cursor: interactive ? .pointingHand : nil))
+                .frame(width: Self.sideGutter, height: Self.bottomGutter).contentShape(Rectangle())
+        }.buttonStyle(QuietButton(showsPointer: false)).foregroundStyle(Color.sub)
+            .background(TablePointer(cursor: interactive ? .pointingHand : nil, session: session))
             .accessibilityLabel(isRow ? "添加行" : "添加列")
             .disabled(isRow ? table.rows.count >= DocumentTable.rowLimit : table.columns.count >= DocumentTable.columnLimit)
             .opacity(interactive ? 1 : 0).allowsHitTesting(interactive).accessibilityHidden(!interactive)
     }
 
-    private func handle(_ axis: AxisMenu, widths: [CGFloat], visible: Bool) -> some View {
-        let label: String = switch axis { case .row(let i): "第\(i + 1)行操作"; case .column(let i): "第\(i + 1)列操作" }
+    private func handle(_ axis: AxisMenu, index: Int, widths: [CGFloat], rows: Rows, visible: Bool) -> some View {
+        let label = "第\(index + 1)\(isRow(axis) ? "行" : "列")操作"
         let shown = interactive && (visible || drag?.source == axis || axisMenu == axis)
-        return Button { editingColumnAlignment = false; axisMenu = axis } label: {
+        return Button { axisMenu = axis } label: {
             Canvas { context, _ in
                 for x in [8.0, 12.0] { for y in [6.0, 10.0, 14.0] {
                     context.fill(Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)), with: .color(.sub))
@@ -329,80 +422,89 @@ struct DocumentTableView: View {
             }.frame(width: 20, height: 20)
                 .rotationEffect(isRow(axis) ? .zero : .degrees(90)).contentShape(Rectangle())
         }.buttonStyle(QuietButton(showsPointer: false))
-            .background(TablePointer(cursor: shown ? (drag?.source == axis ? .closedHand : .openHand) : nil))
+            .background(TablePointer(cursor: shown ? (drag?.source == axis ? .closedHand : .openHand) : nil, session: session))
             .help(label + " · 拖动排序").accessibilityLabel(label)
             .simultaneousGesture(DragGesture(minimumDistance: 5, coordinateSpace: .named(gridCoordinates))
                 .updating($dragging) { _, active, _ in active = true }
                 .onChanged { value in
-                    let point = position(at: value.location, widths: widths)
+                    let point = position(at: value.location, widths: widths, rows: rows)
                     drag = StructureDrag(source: axis, target: isRow(axis) ? point.row : point.column)
                 }
                 .onEnded { value in
-                    let point = position(at: value.location, widths: widths)
+                    let point = position(at: value.location, widths: widths, rows: rows)
                     axisMenu = nil; drag = nil
                     reorder(axis, to: isRow(axis) ? point.row : point.column)
                 })
             .accessibilityAdjustableAction { direction in
-                let i = axisIndex(axis)
+                guard let i = axisIndex(axis, in: table) else { return }
                 if direction == .increment { reorder(axis, to: i + 1) }
                 if direction == .decrement { reorder(axis, to: i - 1) }
             }
-            .popover(isPresented: Binding(get: { axisMenu == axis }, set: { if !$0 { axisMenu = nil } }), arrowEdge: isRow(axis) ? .leading : .top) {
+            .popover(isPresented: Binding(get: { axisMenu == axis }, set: { if !$0, axisMenu == axis { axisMenu = nil } }), arrowEdge: isRow(axis) ? .leading : .top) {
                 structureMenu(axis)
             }
             .opacity(shown ? 1 : 0)
             .allowsHitTesting(interactive && visible).accessibilityHidden(!interactive || !visible)
     }
 
-    private func resizeHandle(_ point: DocumentTable.Position, widths: [CGFloat]) -> some View {
-        let index = point.column
-        return Rectangle().fill(resize?.index == index ? Color.actionBlue.opacity(0.7) : .clear)
-            .frame(width: 2).frame(width: 8).frame(height: Self.rowHeight).contentShape(Rectangle())
-            .background(TablePointer(cursor: .resizeLeftRight))
-            .help("拖动列边界调整宽度")
-            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                .updating($dragging) { _, active, _ in active = true }
-                .onChanged { value in
-                    var state = resize ?? Resize(index: index, row: point.row, start: widths[index], width: widths[index], widths: widths)
-                    state.width = min(720, max(80, state.start + value.translation.width))
-                    resize = state
-                }.onEnded { value in
-                    let width = min(720, max(80, (resize?.start ?? widths[index]) + value.translation.width))
-                    let before = resize?.widths ?? widths
-                    session.change("调整列宽") {
-                        // Freeze the neighbors where they were at drag start. Only the grabbed edge moves.
-                        for i in $0.columns.indices where before.indices.contains(i) { $0.columns[i].width = i == index ? width : before[i] }
-                    }
-                    resize = nil
-                })
-            .accessibilityHidden(true)
-    }
-
-    private func structureMenu(_ axis: AxisMenu) -> some View {
-        let row = isRow(axis), index = axisIndex(axis)
-        return ActionMenu(width: 180) {
-            if !row, editingColumnAlignment, table.columns.indices.contains(index) {
-                ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
-                    menuAction(alignment.label, alignment.icon, selected: table.columns[index].alignment == alignment) {
-                        session.change("列对齐") { $0.columns[index].alignment = alignment }
+    private func resizeHandle(_ index: Int, widths: [CGFloat]) -> some View {
+        TablePointer(cursor: .resizeLeftRight, session: session, resize: { delta, finished in
+            let state = resize ?? Resize(index: index, start: widths[index], width: widths[index], widths: widths)
+            let width = min(720, max(80, state.start + delta))
+            if finished {
+                resize = nil
+                guard abs(delta) >= 2, width != state.start else { return }
+                session.change("调整列宽") {
+                    // Keep the other edges at their drag-start widths, including automatic columns.
+                    for i in $0.columns.indices where state.widths.indices.contains(i) {
+                        $0.columns[i].width = i == index ? width : state.widths[i]
                     }
                 }
             } else {
-                menuAction(row ? "上方插入行" : "左侧插入列", row ? "arrow.up" : "arrow.left") { insert(axis, after: false) }
-                menuAction(row ? "下方插入行" : "右侧插入列", row ? "arrow.down" : "arrow.right") { insert(axis, after: true) }
-                if !row {
-                    Button { editingColumnAlignment = true } label: {
-                        ActionMenuRow(title: "列对齐", icon: "text.alignleft", indicator: "chevron.right")
-                    }.buttonStyle(QuietButton())
-                }
-                ActionMenuDivider()
-                menuAction(row ? "删除行" : "删除列", "trash", destructive: true) {
-                    session.clearSelection()
-                    session.change(row ? "删除表格行" : "删除表格列") {
-                        if row { $0.removeRow(at: index) } else { $0.removeColumn(at: index) }
-                    }
-                }.disabled(row ? table.rows.count == 1 : table.columns.count == 1)
+                resize = Resize(index: index, start: state.start, width: width, widths: state.widths)
             }
+        })
+        .frame(width: index == widths.count - 1 ? Self.resizeTarget / 2 : Self.resizeTarget)
+        .overlay(alignment: index == widths.count - 1 ? .trailing : .center) {
+            if resize?.index == index {
+                Rectangle().fill(Color.actionBlue.opacity(0.7)).frame(width: 2).allowsHitTesting(false)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func structureMenu(_ axis: AxisMenu) -> some View {
+        let row = isRow(axis)
+        return ActionMenu(width: 180) {
+            let snapshot = session.table
+            let index = axisIndex(axis, in: snapshot)
+            let currentAlignment = row ? nil : index.map { snapshot.columns[$0].alignment }
+            menuAction(row ? "上方插入行" : "左侧插入列", row ? "arrow.up" : "arrow.left") { insert(axis, after: false) }.disabled(index == nil)
+            menuAction(row ? "下方插入行" : "右侧插入列", row ? "arrow.down" : "arrow.right") { insert(axis, after: true) }.disabled(index == nil)
+            if let currentAlignment {
+                ActionMenuDivider()
+                HStack(spacing: 4) {
+                    Text("对齐").font(.system(size: 12)).foregroundStyle(Color.sub)
+                    Spacer(minLength: 4)
+                    ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
+                        let active = currentAlignment == alignment
+                        Button {
+                            axisMenu = nil
+                            session.change("列对齐") {
+                                guard let index = axisIndex(axis, in: $0) else { return }
+                                $0.columns[index].alignment = alignment
+                            }
+                        } label: {
+                            Image(systemName: alignment.icon).font(.system(size: 12))
+                                .frame(width: 28, height: 28).contentShape(Rectangle())
+                        }.buttonStyle(QuietButton(fill: active ? .picked : .clear))
+                            .help(alignment.label).accessibilityLabel(alignment.label)
+                            .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }.padding(.horizontal, 8).frame(height: 36)
+            }
+            ActionMenuDivider()
+            menuAction(row ? "删除行" : "删除列", "trash", destructive: true) { remove(axis) }.disabled(index == nil || (row ? snapshot.rows.count == 1 : snapshot.columns.count == 1))
         }
     }
 
@@ -471,24 +573,40 @@ struct DocumentTableView: View {
     }
 
     private func isRow(_ axis: AxisMenu) -> Bool { if case .row = axis { true } else { false } }
-    private func axisIndex(_ axis: AxisMenu) -> Int { switch axis { case .row(let i), .column(let i): i } }
+    // A closing menu may still receive an update after positions have shifted.
+    private func axisIndex(_ axis: AxisMenu, in table: DocumentTable) -> Int? {
+        switch axis {
+        case .row(let id): table.rows.firstIndex { $0.id == id }
+        case .column(let id): table.columns.firstIndex { $0.id == id }
+        }
+    }
+    private func remove(_ axis: AxisMenu) {
+        let row = isRow(axis)
+        guard let index = axisIndex(axis, in: table), (row ? table.rows.count : table.columns.count) > 1 else { return }
+        session.clearSelection()
+        session.change(row ? "删除表格行" : "删除表格列") {
+            if row { $0.removeRow(at: index) } else { $0.removeColumn(at: index) }
+        }
+    }
     private func insert(_ axis: AxisMenu, after: Bool) {
-        let index = axisIndex(axis) + (after ? 1 : 0)
         session.clearSelection()
         session.change(isRow(axis) ? "添加表格行" : "添加表格列") {
+            guard let anchor = axisIndex(axis, in: $0) else { return }
+            let index = anchor + (after ? 1 : 0)
             if isRow(axis) { $0.insertRow(at: index) } else { $0.insertColumn(at: index) }
         }
     }
     private func reorder(_ axis: AxisMenu, to: Int) {
-        let index = axisIndex(axis)
-        guard index != to, (isRow(axis) ? table.rows.indices : table.columns.indices).contains(to) else { return }
+        guard let index = axisIndex(axis, in: table), index != to,
+              (isRow(axis) ? table.rows.indices : table.columns.indices).contains(to) else { return }
         session.clearSelection()
         session.change(isRow(axis) ? "移动表格行" : "移动表格列") {
             if isRow(axis) { $0.moveRow(from: index, to: to) } else { $0.moveColumn(from: index, to: to) }
         }
     }
-    private func position(at point: CGPoint, widths: [CGFloat]) -> DocumentTable.Position {
-        let row = min(table.rows.count - 1, max(0, Int((point.y - Self.topGutter) / Self.rowHeight)))
+    private func position(at point: CGPoint, widths: [CGFloat], rows: Rows) -> DocumentTable.Position {
+        var rowEdge = Self.topGutter
+        let row = rows.heights.firstIndex { height in rowEdge += height; return point.y < rowEdge } ?? (rows.heights.count - 1)
         var edge = Self.sideGutter
         for (column, width) in widths.enumerated() {
             edge += width
