@@ -317,7 +317,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
         guard let hosted = tables[block.id] else { return }
         hosted.session.sync(table)
-        let x = table.wide ? min(52, textContainerOrigin.x) : textContainerOrigin.x
+        let readingEdge = table.wide ? min(52, textContainerOrigin.x) : textContainerOrigin.x
+        let x = readingEdge + 4 - DocumentTableView.sideGutter
         let width = max(1, bounds.width - 2 * x)
         let frame = NSRect(x: x, y: line.fragment.minY, width: width, height: DocumentTableView.height(table))
         if hosted.view.frame != frame { hosted.view.frame = frame }

@@ -42,6 +42,9 @@ struct TableCellEditor: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.drawsBackground = false; scroll.borderType = .noBorder
         let editor = TableCellText(frame: .zero)
+        session.register(editor)
+        scroll.hasHorizontalScroller = false; scroll.hasVerticalScroller = false
+        scroll.horizontalScrollElasticity = .none; scroll.verticalScrollElasticity = .none
         editor.delegate = editor
         editor.isRichText = false; editor.allowsUndo = false
         editor.drawsBackground = false; editor.focusRingType = .none
@@ -54,6 +57,9 @@ struct TableCellEditor: NSViewRepresentable {
         editor.textContainer?.widthTracksTextView = true
         editor.textContainer?.lineFragmentPadding = 0
         editor.textContainerInset = NSSize(width: 8, height: 8)
+        editor.isContinuousSpellCheckingEnabled = false
+        editor.isGrammarCheckingEnabled = false
+        editor.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         scroll.documentView = editor
         return scroll
     }
@@ -62,6 +68,7 @@ struct TableCellEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? TableCellText else { return }
         view.input = self
         view.isEditable = enabled; view.isSelectable = enabled
+        view.setAccessibilityIdentifier("table-cell")
         view.setAccessibilityLabel("第\(position.row + 1)行第\(position.column + 1)列")
         view.refresh()
         if enabled { view.focusIfRequested() }
@@ -82,15 +89,42 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsPaint = true; refresh() }
 
     func focusIfRequested() {
-        guard let input, input.session.needsFocus, let window else { return }
+        guard isEditable, let input, input.session.needsFocus, input.session.selected == input.position,
+              let window else { return }
         guard window.makeFirstResponder(self) else { return }
         input.session.needsFocus = false
         setSelectedRange(NSRange(location: string.utf16.count, length: 0))
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEditable, let input else { return }
+        if event.modifierFlags.contains(.shift), let anchor = input.session.anchor, anchor != input.position {
+            input.session.select(input.position, extend: true, edit: false)
+            return
+        }
+        if window?.firstResponder === self { input.session.beginEditing(input.position) }
+        // AppKit places the caret at the click and tracks text selection without swapping views.
+        super.mouseDown(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // A wheel over a cell should still move the table/document, not an inner editor.
+        enclosingScrollView?.superview?.scrollWheel(with: event)
+    }
+
     override func becomeFirstResponder() -> Bool {
         let result = super.becomeFirstResponder()
-        if result { input?.session.editor = self }
+        if result, let input {
+            input.session.editor = self
+            let cell = input.position
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window?.firstResponder === self, let input = self.input,
+                      input.position == cell, !input.session.needsFocus else { return }
+                input.session.beginEditing(cell)
+            }
+        }
         return result
     }
 
@@ -106,10 +140,16 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         let current = TableCellTypography.attributed(cell, header: input.header, alignment: input.alignment)
         font = .systemFont(ofSize: 13, weight: input.header ? .semibold : .regular)
         alignment = switch input.alignment { case .leading: .left; case .center: .center; case .trailing: .right }
-        textStorage?.setAttributedString(current)
         let location = min(selection.location, current.length)
+        let ink = NSColor(Color.ink)
+        textColor = ink
+        textStorage?.setAttributedString(current)
         setSelectedRange(NSRange(location: location, length: min(selection.length, current.length - location)))
-        insertionPointColor = NSColor(Color.ink)
+        var defaults = TableCellTypography.attributed(.init(" "), header: input.header, alignment: input.alignment).attributes(at: 0, effectiveRange: nil)
+        if current.length > 0 { defaults = current.attributes(at: max(0, min(location - 1, current.length - 1)), effectiveRange: nil) }
+        typingAttributes = defaults
+        insertionPointColor = ink
+        selectedTextAttributes = [.backgroundColor: NSColor(Color.tintBlue), .foregroundColor: ink]
         rendered = cell; savedHeader = input.header; savedAlignment = input.alignment; needsPaint = false
     }
 
@@ -144,6 +184,9 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         switch selector {
         case #selector(insertTab(_:)): input.move(1)
         case #selector(insertBacktab(_:)): input.move(-1)
+        case #selector(insertNewline(_:)): input.session.moveDown()
+        case #selector(insertNewlineIgnoringFieldEditor(_:)), #selector(insertLineBreak(_:)):
+            insertText("\n", replacementRange: selectedRange())
         case #selector(cancelOperation(_:)): input.exit()
         default: return false
         }

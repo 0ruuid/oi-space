@@ -7,14 +7,17 @@ import OiSpaceKit
     var selected: DocumentTable.Position?
     var anchor: DocumentTable.Position?
     var editing = false
-    @ObservationIgnored var needsFocus = false
+    var needsFocus = false
     @ObservationIgnored weak var editor: TableCellText?
+    @ObservationIgnored private let mountedCells = NSHashTable<TableCellText>.weakObjects()
     @ObservationIgnored var save: (DocumentTable, String) -> Bool = { _, _ in false }
     @ObservationIgnored var exit: () -> Void = {}
     @ObservationIgnored var undo: (Bool) -> Void = { _ in }
     @ObservationIgnored var focusBlock: () -> Void = {}
 
     init(_ table: DocumentTable) { self.table = table }
+
+    func register(_ editor: TableCellText) { mountedCells.add(editor) }
 
     func sync(_ value: DocumentTable) {
         if table != value { table = value }
@@ -38,10 +41,32 @@ import OiSpaceKit
         selected = cell
         editing = edit && !extend
         needsFocus = editing
-        if !editing { focusBlock() }
+        if editing {
+            mountedCells.allObjects.first { $0.input?.position == cell && $0.window != nil }?.focusIfRequested()
+        } else { focusBlock() }
+    }
+
+    func beginEditing(_ cell: DocumentTable.Position) {
+        guard table.contains(cell) else { return }
+        if !editing || selected != cell { anchor = cell; selected = cell; editing = true }
+        needsFocus = false
+    }
+
+    func stopEditing() {
+        guard let selected else { return }
+        select(selected, edit: false)
     }
 
     func clearSelection() { editing = false; needsFocus = false; selected = nil; anchor = nil }
+
+    func moveDown() {
+        guard let selected else { return }
+        let next = selected.row + 1
+        if next == table.rows.count {
+            guard next < DocumentTable.rowLimit, change("添加表格行", { $0.insertRow(at: next) }) else { return }
+        }
+        select(.init(row: next, column: selected.column))
+    }
 
     var range: (rows: ClosedRange<Int>, columns: ClosedRange<Int>)? {
         guard let selected else { return nil }
@@ -89,103 +114,311 @@ struct DocumentTableView: View {
     let session: TableInteraction
     @Environment(\.isEnabled) private var enabled
     @State private var hover = false
-    @State private var resizeBase: CGFloat?
-    @State private var resizing: (id: UUID, width: CGFloat)?
-    @State private var columnDrag: (from: Int, to: Int)?
-    @State private var rowDrag: (from: Int, to: Int)?
-    @GestureState private var draggingRange = false
-    @State private var selectionStart: DocumentTable.Position?
+    @State private var hoveredCell: DocumentTable.Position?
+    @GestureState private var dragging = false
+    @State private var drag: StructureDrag?
+    @State private var resize: Resize?
+    @State private var rangeOrigin: DocumentTable.Position?
+    private enum Panel: Equatable { case settings, color, alignment }
+    @State private var panel: Panel?
+    @State private var axisMenu: AxisMenu?
     @State private var addLink = false
     @State private var link = ""
-    @State private var showColors = false
     @Namespace private var gridCoordinates
 
-    private static let rowHeight: CGFloat = 44
-    private static let grip: CGFloat = 24
-    private static let headerHeight: CGFloat = 24
-    private static let controls: CGFloat = 32
-    static let visibleRows = 10
+    private enum AxisMenu: Equatable { case row(Int), column(Int) }
+    private struct StructureDrag { let source: AxisMenu; let target: Int }
+    private struct Resize { let index: Int; let row: Int; let start: CGFloat; var width: CGFloat; let widths: [CGFloat] }
+    static let rowHeight: CGFloat = 36
+    static let sideGutter: CGFloat = 24
+    private static let topGutter: CGFloat = 24
+    private static let bottomGutter: CGFloat = 20
+    static let visibleRows = 12
     static func height(_ table: DocumentTable) -> CGFloat {
-        controls + headerHeight + CGFloat(min(visibleRows, table.rows.count)) * rowHeight + grip + 4
+        topGutter + CGFloat(min(visibleRows, table.rows.count)) * rowHeight + bottomGutter
     }
 
     private var table: DocumentTable { session.table }
-    private var toolsVisible: Bool { enabled && (hover || session.selected != nil || resizing != nil) }
+    private var interactive: Bool { enabled && (hover || session.selected != nil || drag != nil || resize != nil || axisMenu != nil || panel != nil) }
+    private var hotCell: DocumentTable.Position? { hoveredCell ?? session.selected }
 
     var body: some View {
         GeometryReader { geometry in
             let widths = columnWidths(geometry.size.width)
-            VStack(spacing: 0) {
-                toolbar.opacity(toolsVisible ? 1 : 0).allowsHitTesting(toolsVisible).accessibilityHidden(!toolsVisible)
-                ScrollViewReader { proxy in
-                    ScrollView(table.rows.count > Self.visibleRows ? [.horizontal, .vertical] : .horizontal) {
-                        tableGrid(widths)
-                    }.plainScrollBars(table.rows.count > Self.visibleRows ? [.horizontal, .vertical] : .horizontal)
-                        .onChange(of: session.selected) { _, value in
-                            if session.editing, let value { proxy.scrollTo(value) }
+            let axes: Axis.Set = table.rows.count > Self.visibleRows ? [.horizontal, .vertical] : .horizontal
+            ScrollViewReader { proxy in
+                ScrollView(axes) { grid(widths) }
+                    .plainScrollBars(axes)
+                    .onChange(of: session.selected) { _, value in
+                        if rangeOrigin == nil, let value { proxy.scrollTo(value) }
+                    }
+            }
+            .overlay(alignment: .topTrailing) {
+                if interactive {
+                    IconButton(icon: "ellipsis", label: "表格操作") { panel = .settings }
+                        .frame(height: Self.topGutter).padding(.trailing, 4)
+                        .popover(isPresented: Binding(get: { panel != nil }, set: { if !$0 { panel = nil } }), arrowEdge: .top) {
+                            switch panel {
+                            case .color:
+                                ColorPalette(title: "单元格底色", current: selectedColor, fallback: .shell) { color in
+                                    session.updateCells("单元格底色") { $0.color = color }; panel = nil
+                                }
+                            case .alignment:
+                                ActionMenu(width: 180) {
+                                    ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
+                                        menuAction(alignment.label, alignment.icon) { session.updateCells("单元格对齐") { $0.alignment = alignment } }
+                                    }
+                                    menuAction("使用列对齐", "arrow.counterclockwise") { session.updateCells("单元格对齐") { $0.alignment = nil } }
+                                }
+                            case .settings, nil: settingsMenu
+                            }
                         }
                 }
             }
-        }.onHover { hover = $0 }
-            .onChange(of: enabled) { _, enabled in if !enabled { session.clearSelection() } }
-            .onChange(of: draggingRange) { _, dragging in if !dragging { selectionStart = nil } }
-            .alert("单元格链接", isPresented: $addLink) {
-                TextField("网址", text: $link)
-                Button("取消", role: .cancel) {}
-                Button("应用") { format(.link(DocumentEmbed.webURL(link))) }
-                    .disabled(!link.isEmpty && DocumentEmbed.webURL(link) == nil)
-            }
-    }
-
-    private func columnWidths(_ available: CGFloat) -> [CGFloat] {
-        let fixed = table.columns.filter { $0.width > 0 }.reduce(0.0) { $0 + $1.width }
-        let flexible = CGFloat(max(1, table.columns.filter { $0.width == 0 }.count))
-        let auto = max(100, floor((available - 2 * Self.grip - fixed) / flexible))
-        return table.columns.map { column in
-            if let resizing, resizing.id == column.id { return resizing.width }
-            return column.width > 0 ? column.width : auto
+        }
+        .onHover { inside in hover = inside; if !inside { hoveredCell = nil } }
+        .onChange(of: enabled) { _, enabled in if !enabled { session.clearSelection(); panel = nil; axisMenu = nil } }
+        .onChange(of: dragging) { _, active in
+            if !active { drag = nil; resize = nil; rangeOrigin = nil }
+        }
+        .alert("单元格链接", isPresented: $addLink) {
+            TextField("网址", text: $link)
+            Button("取消", role: .cancel) {}
+            Button("应用") { format(.link(DocumentEmbed.webURL(link))) }
+                .disabled(!link.isEmpty && DocumentEmbed.webURL(link) == nil)
         }
     }
 
-    private var toolbar: some View {
-        HStack(spacing: 4) {
-            Spacer(minLength: 0)
-            if session.selected != nil {
-                IconButton(icon: "bold", label: "粗体") { format(.bold) }
-                IconButton(icon: "chevron.left.forwardslash.chevron.right", label: "行内代码") { format(.code) }
-                IconButton(icon: "link", label: "链接") { link = ""; addLink = true }
-                Menu {
-                    ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
-                        Button(alignment.label) { session.updateCells("单元格对齐") { $0.alignment = alignment } }
-                    }
-                    Button("使用列对齐") { session.updateCells("单元格对齐") { $0.alignment = nil } }
-                } label: { Image(systemName: "text.alignleft").accessibilityLabel("单元格对齐") }
-                    .menuStyle(.borderlessButton).tint(Color.sub).fixedSize()
-                IconButton(icon: "paintpalette", label: "单元格底色") { showColors.toggle() }
-                    .popover(isPresented: $showColors, arrowEdge: .bottom) {
-                        ColorPalette(title: "单元格底色", current: selectedColor, fallback: .shell) { color in
-                            session.updateCells("单元格底色") { $0.color = color }; showColors = false
+    private func columnWidths(_ available: CGFloat) -> [CGFloat] {
+        if let resize { return resize.widths.enumerated().map { $0.offset == resize.index ? resize.width : $0.element } }
+        let fixed = table.columns.reduce(0.0) { $0 + $1.width }
+        let flexible = CGFloat(max(1, table.columns.filter { $0.width == 0 }.count))
+        let auto = min(720, max(96, floor((available - 2 * Self.sideGutter - fixed) / flexible)))
+        return table.columns.map { column in
+            column.width > 0 ? column.width : auto
+        }
+    }
+
+    private func grid(_ widths: [CGFloat]) -> some View {
+        let width = widths.reduce(0, +)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: Self.sideGutter)
+                ForEach(table.columns.indices, id: \.self) { index in
+                    handle(.column(index), widths: widths, visible: hotCell?.column == index)
+                        .frame(width: widths[index], height: Self.topGutter)
+                        .onHover { if $0 { noteHover(column: index) } }
+                }
+            }
+            HStack(alignment: .top, spacing: 0) {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(table.rows.enumerated()), id: \.element.id) { y, row in
+                        HStack(spacing: 0) {
+                            handle(.row(y), widths: widths, visible: hotCell?.row == y)
+                                .frame(width: Self.sideGutter, height: Self.rowHeight)
+                                .onHover { if $0 { noteHover(row: y) } }
+                            HStack(spacing: 0) {
+                                ForEach(Array(table.columns.enumerated()), id: \.element.id) { x, _ in
+                                    // The editor and its text layout stay mounted when the cell gains focus.
+                                    cell(row.cells[x], at: .init(row: y, column: x), widths: widths)
+                                        .id(DocumentTable.Position(row: y, column: x))
+                                }
+                            }.background(Color.page)
+                            .overlay { if y == 0 { Rectangle().fill(Color.rule).frame(height: 1).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false) } }
                         }
                     }
+                }.frame(width: width + Self.sideGutter)
+                edgeAdd(isRow: false).frame(width: Self.sideGutter, height: Self.rowHeight)
+                    .padding(.top, CGFloat(min(session.selected?.row ?? 0, table.rows.count - 1)) * Self.rowHeight)
             }
-            Menu {
-                ForEach(DocumentTable.Style.allCases, id: \.self) { style in
-                    Button { session.change("表格样式") { $0.style = style } } label: {
-                        Label(style.label, systemImage: table.style == style ? "checkmark" : "tablecells")
+            edgeAdd(isRow: true).frame(width: width, height: Self.bottomGutter).padding(.leading, Self.sideGutter)
+        }.coordinateSpace(name: gridCoordinates)
+    }
+
+    private func cell(_ value: DocumentTable.Cell, at point: DocumentTable.Position, widths: [CGFloat]) -> some View {
+        let header = (point.row == 0 && table.headerRow) || (point.column == 0 && table.headerColumn)
+        let alignment = value.alignment ?? table.columns[point.column].alignment
+        let selected = session.range.map { $0.rows.contains(point.row) && $0.columns.contains(point.column) } ?? false
+        let editing = session.editing && session.selected == point
+        let fill: Color = value.color.map { Color(rgb: $0).opacity(0.22) }
+            ?? (header ? .shell : table.style == .striped && point.row % 2 == 1 ? .shell.opacity(0.55) : .clear)
+        return TableCellEditor(cell: value, header: header, alignment: alignment, position: point, session: session, onChange: { new in
+            session.change("编辑单元格") { if $0.contains(point) { $0.rows[point.row].cells[point.column] = new } }
+        }, move: session.move, exit: session.stopEditing, pasteGrid: session.paste, undo: session.undo)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .frame(width: widths[point.column], height: Self.rowHeight)
+            .background {
+                Rectangle().fill(fill)
+                if selected { Rectangle().fill(editing ? Color.picked.opacity(0.64) : Color.tintBlue.opacity(0.82)) }
+            }
+            .overlay(alignment: .bottom) { Rectangle().fill(Color.rule).frame(height: 1).allowsHitTesting(false) }
+            .overlay(alignment: .leading) {
+                Rectangle().fill(Color.rule.opacity(point.column == 0 || table.style == .grid ? 1 : 0.60)).frame(width: 1).allowsHitTesting(false)
+            }
+            .overlay(alignment: .trailing) {
+                if point.column == widths.count - 1 { Rectangle().fill(Color.rule).frame(width: 1).allowsHitTesting(false) }
+            }
+            .overlay(alignment: .trailing) {
+                if interactive && (hotCell == point || resize?.index == point.column && resize?.row == point.row) {
+                    resizeHandle(point, widths: widths)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if interactive {
+                    Color.clear.frame(height: 4).contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(gridCoordinates))
+                            .updating($dragging) { _, active, _ in active = true }
+                            .onChanged { drag in
+                                if rangeOrigin == nil {
+                                    rangeOrigin = point; session.select(point, edit: false)
+                                }
+                                session.select(position(at: drag.location, widths: widths), extend: true, edit: false)
+                            }.onEnded { _ in rangeOrigin = nil })
+                        .accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment: .leading) {
+                if case .column = drag?.source, drag?.target == point.column {
+                    Rectangle().fill(Color.actionBlue.opacity(0.72)).frame(width: 2).allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .top) {
+                if case .row = drag?.source, drag?.target == point.row {
+                    Rectangle().fill(Color.actionBlue.opacity(0.72)).frame(height: 2).allowsHitTesting(false)
+                }
+            }
+            .onHover { if $0 { hoveredCell = point } }
+    }
+
+    private func noteHover(row: Int? = nil, column: Int? = nil) {
+        let current = hotCell ?? .init(row: 0, column: 0)
+        hoveredCell = .init(row: row ?? current.row, column: column ?? current.column)
+    }
+
+    private func edgeAdd(isRow: Bool) -> some View {
+        Button {
+            session.change(isRow ? "添加表格行" : "添加表格列") {
+                if isRow { $0.insertRow(at: $0.rows.count) } else { $0.insertColumn(at: $0.columns.count) }
+            }
+        } label: {
+            Image(systemName: "plus").font(.system(size: 10, weight: .medium))
+                .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+        }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
+            .accessibilityLabel(isRow ? "添加行" : "添加列")
+            .disabled(isRow ? table.rows.count >= DocumentTable.rowLimit : table.columns.count >= DocumentTable.columnLimit)
+            .opacity(interactive ? 1 : 0).allowsHitTesting(interactive).accessibilityHidden(!interactive)
+    }
+
+    private func handle(_ axis: AxisMenu, widths: [CGFloat], visible: Bool) -> some View {
+        let label: String = switch axis { case .row(let i): "第\(i + 1)行操作"; case .column(let i): "第\(i + 1)列操作" }
+        return Button { axisMenu = axis } label: {
+            Image(systemName: "ellipsis").font(.system(size: 11, weight: .semibold))
+                .rotationEffect(isRow(axis) ? .degrees(90) : .zero)
+                .frame(width: 20, height: 20).contentShape(Rectangle())
+        }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
+            .help(label + " · 拖动排序").accessibilityLabel(label)
+            .simultaneousGesture(DragGesture(minimumDistance: 5, coordinateSpace: .named(gridCoordinates))
+                .updating($dragging) { _, active, _ in active = true }
+                .onChanged { value in
+                    let point = position(at: value.location, widths: widths)
+                    drag = StructureDrag(source: axis, target: isRow(axis) ? point.row : point.column)
+                }
+                .onEnded { value in
+                    let point = position(at: value.location, widths: widths)
+                    axisMenu = nil; drag = nil
+                    reorder(axis, to: isRow(axis) ? point.row : point.column)
+                })
+            .accessibilityAdjustableAction { direction in
+                let i = axisIndex(axis)
+                if direction == .increment { reorder(axis, to: i + 1) }
+                if direction == .decrement { reorder(axis, to: i - 1) }
+            }
+            .popover(isPresented: Binding(get: { axisMenu == axis }, set: { if !$0 { axisMenu = nil } }), arrowEdge: isRow(axis) ? .leading : .top) {
+                structureMenu(axis)
+            }
+            .opacity(interactive && (visible || drag?.source == axis || axisMenu == axis) ? 1 : 0)
+            .allowsHitTesting(interactive && visible).accessibilityHidden(!interactive || !visible)
+    }
+
+    private func resizeHandle(_ point: DocumentTable.Position, widths: [CGFloat]) -> some View {
+        let index = point.column
+        return Rectangle().fill(resize?.index == index ? Color.actionBlue.opacity(0.7) : .clear)
+            .frame(width: 2).frame(width: 8).frame(height: Self.rowHeight).contentShape(Rectangle())
+            .onContinuousHover { phase in
+                if case .active = phase { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
+            }.help("拖动列边界调整宽度")
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($dragging) { _, active, _ in active = true }
+                .onChanged { value in
+                    var state = resize ?? Resize(index: index, row: point.row, start: widths[index], width: widths[index], widths: widths)
+                    state.width = min(720, max(80, state.start + value.translation.width))
+                    resize = state
+                }.onEnded { value in
+                    let width = min(720, max(80, (resize?.start ?? widths[index]) + value.translation.width))
+                    let before = resize?.widths ?? widths
+                    session.change("调整列宽") {
+                        // Freeze the neighbors where they were at drag start. Only the grabbed edge moves.
+                        for i in $0.columns.indices where before.indices.contains(i) { $0.columns[i].width = i == index ? width : before[i] }
+                    }
+                    resize = nil
+                })
+            .accessibilityHidden(true)
+    }
+
+    private func structureMenu(_ axis: AxisMenu) -> some View {
+        let row = isRow(axis), index = axisIndex(axis)
+        return ActionMenu(width: 180) {
+            menuAction(row ? "上方插入行" : "左侧插入列", row ? "arrow.up" : "arrow.left") { insert(axis, after: false) }
+            menuAction(row ? "下方插入行" : "右侧插入列", row ? "arrow.down" : "arrow.right") { insert(axis, after: true) }
+            if !row && table.columns.indices.contains(index) {
+                ActionMenuDivider()
+                ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
+                    menuAction(alignment.label, alignment.icon, selected: table.columns[index].alignment == alignment) {
+                        session.change("列对齐") { $0.columns[index].alignment = alignment }
                     }
                 }
-                Divider()
-                Toggle("首行表头", isOn: setting(\.headerRow, "首行表头"))
-                Toggle("首列表头", isOn: setting(\.headerColumn, "首列表头"))
-                Toggle("宽表", isOn: setting(\.wide, "表格宽度"))
-                Button("重置列宽") { session.change("重置列宽") { for i in $0.columns.indices { $0.columns[i].width = 0 } } }
-                Divider()
-                Button("复制所选单元格", action: session.copy).disabled(session.selected == nil)
-                Button("粘贴单元格", action: pasteSelection)
-                Button("清空所选内容") { session.updateCells("清空单元格") { $0.text = ""; $0.runs = [] } }.disabled(session.selected == nil)
-            } label: { Image(systemName: "slider.horizontal.3").accessibilityLabel("表格设置") }
-                .menuStyle(.borderlessButton).tint(Color.sub).fixedSize()
-        }.padding(.trailing, 4).frame(height: Self.controls)
+            }
+            ActionMenuDivider()
+            menuAction(row ? "删除行" : "删除列", "trash", destructive: true) {
+                session.clearSelection()
+                session.change(row ? "删除表格行" : "删除表格列") {
+                    if row { $0.removeRow(at: index) } else { $0.removeColumn(at: index) }
+                }
+            }.disabled(row ? table.rows.count == 1 : table.columns.count == 1)
+        }
+    }
+
+    private var settingsMenu: some View {
+        ActionMenu(width: 216) {
+            ForEach(DocumentTable.Style.allCases, id: \.self) { style in
+                menuAction(style.label, "tablecells", selected: table.style == style) { session.change("表格样式") { $0.style = style } }
+            }
+            ActionMenuDivider()
+            menuAction("首行表头", "tablecells", selected: table.headerRow) { session.change("首行表头") { $0.headerRow.toggle() } }
+            menuAction("首列表头", "tablecells", selected: table.headerColumn) { session.change("首列表头") { $0.headerColumn.toggle() } }
+            menuAction("宽表", "arrow.left.and.right", selected: table.wide) { session.change("表格宽度") { $0.wide.toggle() } }
+            menuAction("重置列宽", "arrow.counterclockwise") { session.change("重置列宽") { for i in $0.columns.indices { $0.columns[i].width = 0 } } }
+            ActionMenuDivider()
+            menuAction("复制单元格", "document.on.document", action: session.copy).disabled(session.selected == nil)
+            menuAction("粘贴单元格", "document.on.clipboard", action: pasteSelection)
+            if session.selected != nil {
+                ActionMenuDivider()
+                menuAction("粗体", "bold") { format(.bold) }
+                menuAction("行内代码", "chevron.left.forwardslash.chevron.right") { format(.code) }
+                menuAction("链接", "link") { link = ""; addLink = true }
+                Button { panel = .color } label: { ActionMenuRow(title: "底色", icon: "paintpalette", indicator: "chevron.right") }
+                    .buttonStyle(QuietButton())
+                Button { panel = .alignment } label: { ActionMenuRow(title: "单元格对齐", icon: "text.alignleft", indicator: "chevron.right") }
+                    .buttonStyle(QuietButton())
+                menuAction("清空内容", "eraser", destructive: true) { session.updateCells("清空单元格") { $0.text = ""; $0.runs = [] } }
+            }
+        }
+    }
+
+    private func menuAction(_ title: String, _ icon: String, selected: Bool = false, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+        Button { axisMenu = nil; panel = nil; action() } label: {
+            ActionMenuRow(title: title, icon: icon, indicator: selected ? "checkmark" : nil, destructive: destructive)
+        }.buttonStyle(QuietButton())
     }
 
     private var selectedColor: UInt32? {
@@ -193,189 +426,42 @@ struct DocumentTableView: View {
         return table.rows[selected.row].cells[selected.column].color
     }
 
-    private func setting(_ key: WritableKeyPath<DocumentTable, Bool>, _ name: String) -> Binding<Bool> {
-        Binding(get: { table[keyPath: key] }, set: { value in session.change(name) { $0[keyPath: key] = value } })
-    }
     private func format(_ style: DocumentTable.Cell.Format) {
         if session.editing, let editor = session.editor { editor.apply(style) }
         else { session.updateCells("单元格格式") { $0.format(style, at: NSRange(location: 0, length: $0.text.utf16.count)) } }
     }
+
     private func pasteSelection() {
         guard let text = NSPasteboard.general.string(forType: .string) else { return }
         _ = session.paste(DocumentTable.spreadsheetCells(text) ?? [[text]])
     }
 
-    private func tableGrid(_ widths: [CGFloat]) -> some View {
-        let width = widths.reduce(0, +)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
-                Color.clear.frame(width: Self.grip, height: Self.headerHeight)
-                ForEach(Array(table.columns.enumerated()), id: \.element.id) { i, column in
-                    columnHandle(i, widths: widths).frame(width: widths[i], height: Self.headerHeight)
-                }
-            }.opacity(toolsVisible ? 1 : 0).allowsHitTesting(toolsVisible).accessibilityHidden(!toolsVisible)
-            HStack(alignment: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    ForEach(Array(table.rows.enumerated()), id: \.element.id) { i, _ in rowHandle(i) }
-                }.frame(width: Self.grip).opacity(toolsVisible ? 1 : 0).allowsHitTesting(toolsVisible).accessibilityHidden(!toolsVisible)
-                VStack(spacing: 0) {
-                    ForEach(Array(table.rows.enumerated()), id: \.element.id) { y, row in
-                        HStack(spacing: 0) {
-                            ForEach(Array(table.columns.enumerated()), id: \.element.id) { x, column in
-                                cell(row.cells[x], at: .init(row: y, column: x), widths: widths)
-                                    .id(DocumentTable.Position(row: y, column: x))
-                            }
-                        }
-                    }
-                }.clipShape(RoundedRectangle(cornerRadius: Corners.control))
-                    .overlay { RoundedRectangle(cornerRadius: Corners.control).strokeBorder(Color.rule).allowsHitTesting(false) }
-                Button { session.change("添加表格列") { $0.insertColumn(at: $0.columns.count) } } label: {
-                    Image(systemName: "plus").frame(width: Self.grip, height: Self.rowHeight).contentShape(Rectangle())
-                }.buttonStyle(QuietButton()).foregroundStyle(Color.sub).accessibilityLabel("添加列")
-                    .disabled(table.columns.count >= DocumentTable.columnLimit)
-                    .opacity(toolsVisible ? 1 : 0).allowsHitTesting(toolsVisible).accessibilityHidden(!toolsVisible)
-            }
-            Button { session.change("添加表格行") { $0.insertRow(at: $0.rows.count) } } label: {
-                Image(systemName: "plus").frame(width: width, height: Self.grip).contentShape(Rectangle())
-            }.buttonStyle(QuietButton()).foregroundStyle(Color.sub).accessibilityLabel("添加行")
-                .padding(.leading, Self.grip).disabled(table.rows.count >= DocumentTable.rowLimit)
-                .opacity(toolsVisible ? 1 : 0).allowsHitTesting(toolsVisible).accessibilityHidden(!toolsVisible)
-        }.coordinateSpace(name: gridCoordinates).padding(.bottom, 4)
+    private func isRow(_ axis: AxisMenu) -> Bool { if case .row = axis { true } else { false } }
+    private func axisIndex(_ axis: AxisMenu) -> Int { switch axis { case .row(let i), .column(let i): i } }
+    private func insert(_ axis: AxisMenu, after: Bool) {
+        let index = axisIndex(axis) + (after ? 1 : 0)
+        session.clearSelection()
+        session.change(isRow(axis) ? "添加表格行" : "添加表格列") {
+            if isRow(axis) { $0.insertRow(at: index) } else { $0.insertColumn(at: index) }
+        }
     }
-
-    private func cell(_ value: DocumentTable.Cell, at position: DocumentTable.Position, widths: [CGFloat]) -> some View {
-        let header = (position.row == 0 && table.headerRow) || (position.column == 0 && table.headerColumn)
-        let alignment = value.alignment ?? table.columns[position.column].alignment
-        let highlighted = session.range.map { $0.rows.contains(position.row) && $0.columns.contains(position.column) } ?? false
-        return ZStack(alignment: .top) {
-            if session.editing && session.selected == position {
-                TableCellEditor(cell: value, header: header, alignment: alignment, position: position, session: session, onChange: { new in
-                    session.change("编辑单元格") { if $0.contains(position) { $0.rows[position.row].cells[position.column] = new } }
-                }, move: session.move, exit: session.exit, pasteGrid: session.paste, undo: session.undo)
-            } else {
-                Button {
-                    session.select(position, extend: NSEvent.modifierFlags.contains(.shift))
-                } label: {
-                    Text(AttributedString(TableCellTypography.attributed(value, header: header, alignment: alignment)))
-                        .font(.system(size: 13, weight: header ? .semibold : .regular)).lineLimit(2)
-                        .multilineTextAlignment(alignment.text)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.frame)
-                        .padding(.horizontal, 8).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel("第\(position.row + 1)行第\(position.column + 1)列")
-                    .accessibilityValue(value.text)
-                    .accessibilityAddTraits(highlighted ? .isSelected : [])
-            }
-            if toolsVisible {
-                // Only the cell edge starts a cell-range drag. The text body keeps native text selection.
-                Color.clear.frame(height: 4).contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(gridCoordinates))
-                        .updating($draggingRange) { _, active, _ in active = true }
-                        .onChanged { drag in
-                            if selectionStart == nil { selectionStart = position; session.select(position, edit: false) }
-                            if let end = hitCell(drag.location, widths: widths) { session.select(end, extend: true, edit: false) }
-                        }.onEnded { _ in selectionStart = nil })
-                    .accessibilityHidden(true)
-            }
-        }.frame(width: widths[position.column], height: Self.rowHeight)
-            .background {
-                Rectangle().fill(value.color.map { Color(rgb: $0).opacity(0.22) }
-                    ?? (header ? .picked : table.style == .striped && position.row % 2 == 1 ? .shell : .page))
-            }
-            .overlay { if highlighted { Color.tintBlue.opacity(0.38).allowsHitTesting(false) } }
-            .overlay(alignment: .bottom) { Rectangle().fill(Color.rule).frame(height: 1).allowsHitTesting(false) }
-            .overlay(alignment: .trailing) {
-                if table.style == .grid || (table.headerColumn && position.column == 0) {
-                    Rectangle().fill(Color.rule).frame(width: 1).allowsHitTesting(false)
-                }
-            }
-            .overlay { if highlighted { Rectangle().strokeBorder(Color.actionBlue.opacity(0.7)).allowsHitTesting(false) } }
+    private func reorder(_ axis: AxisMenu, to: Int) {
+        let index = axisIndex(axis)
+        guard index != to, (isRow(axis) ? table.rows.indices : table.columns.indices).contains(to) else { return }
+        session.clearSelection()
+        session.change(isRow(axis) ? "移动表格行" : "移动表格列") {
+            if isRow(axis) { $0.moveRow(from: index, to: to) } else { $0.moveColumn(from: index, to: to) }
+        }
     }
-
-    // Supply the exact widths of the row being drawn, including temporary resize feedback.
-    private func hitCell(_ point: CGPoint, widths: [CGFloat]) -> DocumentTable.Position? {
-        guard !widths.isEmpty, !table.rows.isEmpty else { return nil }
-        let y = min(table.rows.count - 1, max(0, Int((point.y - Self.headerHeight) / Self.rowHeight)))
-        return .init(row: y, column: columnAt(point.x, widths: widths))
+    private func position(at point: CGPoint, widths: [CGFloat]) -> DocumentTable.Position {
+        let row = min(table.rows.count - 1, max(0, Int((point.y - Self.topGutter) / Self.rowHeight)))
+        var edge = Self.sideGutter
+        for (column, width) in widths.enumerated() {
+            edge += width
+            if point.x < edge { return .init(row: row, column: column) }
+        }
+        return .init(row: row, column: widths.count - 1)
     }
-    private func columnAt(_ x: CGFloat, widths: [CGFloat]) -> Int {
-        var end = Self.grip
-        for (index, width) in widths.enumerated() { end += width; if x < end { return index } }
-        return max(0, widths.count - 1)
-    }
-
-    private func columnHandle(_ index: Int, widths: [CGFloat]) -> some View {
-        let column = table.columns[index]
-        return HStack(spacing: 4) {
-            Image(systemName: "line.3.horizontal").frame(width: 24, height: 24).contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(gridCoordinates))
-                    .onChanged { columnDrag = (index, columnAt($0.location.x, widths: widths)) }
-                    .onEnded {
-                        let destination = columnAt($0.location.x, widths: widths)
-                        columnDrag = nil; session.clearSelection()
-                        session.change("移动表格列") { $0.moveColumn(from: index, to: destination) }
-                    })
-                .pointingCursor().help("拖动列排序")
-                .accessibilityLabel("第\(index + 1)列，拖动排序")
-                .accessibilityAdjustableAction { direction in
-                    if direction == .increment || direction == .decrement {
-                        session.clearSelection()
-                        session.change("移动表格列") { $0.moveColumn(from: index, to: index + (direction == .increment ? 1 : -1)) }
-                    }
-                }
-            Menu {
-                Button("左侧插入列") { session.clearSelection(); session.change("添加表格列") { $0.insertColumn(at: index) } }
-                Button("右侧插入列") { session.clearSelection(); session.change("添加表格列") { $0.insertColumn(at: index + 1) } }
-                Menu("列对齐") {
-                    ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
-                        Button(alignment.label) { session.change("列对齐") { $0.columns[index].alignment = alignment } }
-                    }
-                }
-                Button("删除列", role: .destructive) { session.clearSelection(); session.change("删除表格列") { $0.removeColumn(at: index) } }.disabled(table.columns.count == 1)
-            } label: { Text("\(index + 1)").font(.system(size: 11).monospacedDigit()).accessibilityLabel("第\(index + 1)列操作") }
-                .menuStyle(.borderlessButton).tint(Color.sub).fixedSize()
-            Spacer(minLength: 0)
-            Image(systemName: "arrow.left.and.right").font(.system(size: 9))
-                .frame(width: 20, height: 24).contentShape(Rectangle()).help("拖动调整列宽")
-                .onContinuousHover { phase in
-                    if case .active = phase { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
-                }
-                .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { drag in
-                        let base = resizeBase ?? widths[index]
-                        resizeBase = base; resizing = (column.id, min(720, max(80, base + drag.translation.width)))
-                    }.onEnded { _ in
-                        if let resizing { session.change("调整列宽") { $0.columns[index].width = resizing.width } }
-                        resizeBase = nil; resizing = nil
-                    })
-        }.padding(.horizontal, 4).foregroundStyle(Color.sub)
-            .background(columnDrag?.to == index ? Color.tintBlue : .clear, in: RoundedRectangle(cornerRadius: Corners.control))
-    }
-
-    private func rowHandle(_ index: Int) -> some View {
-        Image(systemName: "line.3.horizontal").font(.system(size: 10)).foregroundStyle(Color.sub)
-            .frame(width: Self.grip, height: Self.rowHeight).contentShape(Rectangle())
-            .background(rowDrag?.to == index ? Color.tintBlue : .clear, in: RoundedRectangle(cornerRadius: Corners.control))
-            .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(gridCoordinates))
-                .onChanged { rowDrag = (index, rowAt($0.location.y)) }
-                .onEnded { drag in
-                    rowDrag = nil; session.clearSelection()
-                    session.change("移动表格行") { $0.moveRow(from: index, to: rowAt(drag.location.y)) }
-                })
-            .pointingCursor().help("拖动行排序").accessibilityLabel("第\(index + 1)行，拖动排序")
-            .accessibilityAdjustableAction { direction in
-                if direction == .increment || direction == .decrement {
-                    session.clearSelection()
-                    session.change("移动表格行") { $0.moveRow(from: index, to: index + (direction == .increment ? 1 : -1)) }
-                }
-            }
-            .contextMenu {
-                Button("上方插入行") { session.clearSelection(); session.change("添加表格行") { $0.insertRow(at: index) } }
-                Button("下方插入行") { session.clearSelection(); session.change("添加表格行") { $0.insertRow(at: index + 1) } }
-                Button("删除行", role: .destructive) { session.clearSelection(); session.change("删除表格行") { $0.removeRow(at: index) } }.disabled(table.rows.count == 1)
-            }
-    }
-    private func rowAt(_ y: CGFloat) -> Int { min(table.rows.count - 1, max(0, Int((y - Self.headerHeight) / Self.rowHeight))) }
 }
 
 private extension DocumentTable.Style {
@@ -383,6 +469,5 @@ private extension DocumentTable.Style {
 }
 private extension DocumentTable.Alignment {
     var label: String { switch self { case .leading: "左对齐"; case .center: "居中"; case .trailing: "右对齐" } }
-    var text: TextAlignment { switch self { case .leading: .leading; case .center: .center; case .trailing: .trailing } }
-    var frame: Alignment { switch self { case .leading: .leading; case .center: .center; case .trailing: .trailing } }
+    var icon: String { switch self { case .leading: "text.alignleft"; case .center: "text.aligncenter"; case .trailing: "text.alignright" } }
 }
