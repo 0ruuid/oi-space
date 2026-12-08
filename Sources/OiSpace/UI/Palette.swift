@@ -99,11 +99,13 @@ private struct PointingCursor: ViewModifier {
 struct QuietButton: ButtonStyle {
     var hoverFill: Color = .picked
     var fill: Color = .clear
-    func makeBody(configuration: Configuration) -> some View { Surface(configuration: configuration, hoverFill: hoverFill, fill: fill) }
+    var showsPointer = true
+    func makeBody(configuration: Configuration) -> some View { Surface(configuration: configuration, hoverFill: hoverFill, fill: fill, showsPointer: showsPointer) }
     private struct Surface: View {
         let configuration: Configuration
         let hoverFill: Color
         let fill: Color
+        let showsPointer: Bool
         @Environment(\.isEnabled) var isEnabled
         @Environment(\.holdsMenuBackgroundAppearance) var holdsAppearance
         @State var hover = false
@@ -118,8 +120,16 @@ struct QuietButton: ButtonStyle {
                 }
                 .opacity(isEnabled || holdsAppearance ? 1 : 0.4)
                 .onHover { hover = $0 }
-                .pointingCursor(isEnabled)
+                .modifier(ButtonPointer(enabled: isEnabled, showsPointer: showsPointer))
         }
+    }
+}
+
+private struct ButtonPointer: ViewModifier {
+    let enabled: Bool
+    let showsPointer: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if showsPointer { content.pointingCursor(enabled) } else { content }
     }
 }
 

@@ -8,6 +8,8 @@ import OiSpaceKit
     var anchor: DocumentTable.Position?
     var editing = false
     var needsFocus = false
+    var cellMenu: DocumentTable.Position?
+    var settingsVisible = false
     @ObservationIgnored weak var editor: TableCellText?
     @ObservationIgnored private let mountedCells = NSHashTable<TableCellText>.weakObjects()
     @ObservationIgnored var save: (DocumentTable, String) -> Bool = { _, _ in false }
@@ -23,6 +25,7 @@ import OiSpaceKit
         if table != value { table = value }
         if let selected, !value.contains(selected) { clearSelection() }
         if let anchor, !value.contains(anchor) { self.anchor = selected }
+        if let cellMenu, !value.contains(cellMenu) { self.cellMenu = nil }
     }
 
     @discardableResult func change(_ name: String, _ update: (inout DocumentTable) -> Void) -> Bool {
@@ -57,7 +60,17 @@ import OiSpaceKit
         select(selected, edit: false)
     }
 
-    func clearSelection() { editing = false; needsFocus = false; selected = nil; anchor = nil }
+    func openCellMenu(at cell: DocumentTable.Position) {
+        guard table.contains(cell), editor?.hasMarkedText() != true else { return }
+        if selected != cell && range.map({ $0.rows.contains(cell.row) && $0.columns.contains(cell.column) }) != true {
+            select(cell, edit: false)
+        }
+        cellMenu = cell
+    }
+
+    func clearSelection() {
+        editing = false; needsFocus = false; selected = nil; anchor = nil; cellMenu = nil; settingsVisible = false
+    }
 
     func moveDown() {
         guard let selected else { return }
@@ -119,9 +132,10 @@ struct DocumentTableView: View {
     @State private var drag: StructureDrag?
     @State private var resize: Resize?
     @State private var rangeOrigin: DocumentTable.Position?
-    private enum Panel: Equatable { case settings, color, alignment }
-    @State private var panel: Panel?
+    private enum CellPanel { case actions, color, alignment }
+    @State private var cellPanel: CellPanel = .actions
     @State private var axisMenu: AxisMenu?
+    @State private var editingColumnAlignment = false
     @State private var addLink = false
     @State private var link = ""
     @Namespace private var gridCoordinates
@@ -139,7 +153,7 @@ struct DocumentTableView: View {
     }
 
     private var table: DocumentTable { session.table }
-    private var interactive: Bool { enabled && (hover || session.selected != nil || drag != nil || resize != nil || axisMenu != nil || panel != nil) }
+    private var interactive: Bool { enabled && (hover || session.selected != nil || drag != nil || resize != nil || axisMenu != nil || session.settingsVisible || session.cellMenu != nil) }
     private var hotCell: DocumentTable.Position? { hoveredCell ?? session.selected }
 
     var body: some View {
@@ -155,29 +169,19 @@ struct DocumentTableView: View {
             }
             .overlay(alignment: .topTrailing) {
                 if interactive {
-                    IconButton(icon: "ellipsis", label: "表格操作") { panel = .settings }
-                        .frame(height: Self.topGutter).padding(.trailing, 4)
-                        .popover(isPresented: Binding(get: { panel != nil }, set: { if !$0 { panel = nil } }), arrowEdge: .top) {
-                            switch panel {
-                            case .color:
-                                ColorPalette(title: "单元格底色", current: selectedColor, fallback: .shell) { color in
-                                    session.updateCells("单元格底色") { $0.color = color }; panel = nil
-                                }
-                            case .alignment:
-                                ActionMenu(width: 180) {
-                                    ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
-                                        menuAction(alignment.label, alignment.icon) { session.updateCells("单元格对齐") { $0.alignment = alignment } }
-                                    }
-                                    menuAction("使用列对齐", "arrow.counterclockwise") { session.updateCells("单元格对齐") { $0.alignment = nil } }
-                                }
-                            case .settings, nil: settingsMenu
-                            }
-                        }
+                    Button { session.settingsVisible = true } label: {
+                        Image(systemName: "slider.horizontal.3").font(.system(size: 12))
+                            .frame(width: 24, height: Self.topGutter).contentShape(Rectangle())
+                    }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
+                        .background(TablePointer(cursor: .pointingHand))
+                        .help("表格设置").accessibilityLabel("表格设置")
+                        .popover(isPresented: Binding(get: { session.settingsVisible }, set: { session.settingsVisible = $0 }), arrowEdge: .top) { settingsMenu }
                 }
             }
         }
         .onHover { inside in hover = inside; if !inside { hoveredCell = nil } }
-        .onChange(of: enabled) { _, enabled in if !enabled { session.clearSelection(); panel = nil; axisMenu = nil } }
+        .onChange(of: enabled) { _, enabled in if !enabled { session.clearSelection(); axisMenu = nil } }
+        .onChange(of: session.cellMenu) { _, _ in cellPanel = .actions }
         .onChange(of: dragging) { _, active in
             if !active { drag = nil; resize = nil; rangeOrigin = nil }
         }
@@ -229,7 +233,6 @@ struct DocumentTableView: View {
                     }
                 }.frame(width: width + Self.sideGutter)
                 edgeAdd(isRow: false).frame(width: Self.sideGutter, height: Self.rowHeight)
-                    .padding(.top, CGFloat(min(session.selected?.row ?? 0, table.rows.count - 1)) * Self.rowHeight)
             }
             edgeAdd(isRow: true).frame(width: width, height: Self.bottomGutter).padding(.leading, Self.sideGutter)
         }.coordinateSpace(name: gridCoordinates)
@@ -266,6 +269,7 @@ struct DocumentTableView: View {
             .overlay(alignment: .bottom) {
                 if interactive {
                     Color.clear.frame(height: 4).contentShape(Rectangle())
+                        .background(TablePointer(cursor: .arrow))
                         .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(gridCoordinates))
                             .updating($dragging) { _, active, _ in active = true }
                             .onChanged { drag in
@@ -288,6 +292,10 @@ struct DocumentTableView: View {
                 }
             }
             .onHover { if $0 { hoveredCell = point } }
+            .accessibilityAction(named: Text("单元格操作")) { session.openCellMenu(at: point) }
+            .popover(isPresented: Binding(get: { session.cellMenu == point }, set: {
+                if !$0, session.cellMenu == point { session.cellMenu = nil }
+            }), arrowEdge: .bottom) { cellMenu }
     }
 
     private func noteHover(row: Int? = nil, column: Int? = nil) {
@@ -304,6 +312,7 @@ struct DocumentTableView: View {
             Image(systemName: "plus").font(.system(size: 10, weight: .medium))
                 .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
         }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
+            .background(TablePointer(cursor: interactive ? .pointingHand : nil))
             .accessibilityLabel(isRow ? "添加行" : "添加列")
             .disabled(isRow ? table.rows.count >= DocumentTable.rowLimit : table.columns.count >= DocumentTable.columnLimit)
             .opacity(interactive ? 1 : 0).allowsHitTesting(interactive).accessibilityHidden(!interactive)
@@ -311,11 +320,16 @@ struct DocumentTableView: View {
 
     private func handle(_ axis: AxisMenu, widths: [CGFloat], visible: Bool) -> some View {
         let label: String = switch axis { case .row(let i): "第\(i + 1)行操作"; case .column(let i): "第\(i + 1)列操作" }
-        return Button { axisMenu = axis } label: {
-            Image(systemName: "ellipsis").font(.system(size: 11, weight: .semibold))
-                .rotationEffect(isRow(axis) ? .degrees(90) : .zero)
-                .frame(width: 20, height: 20).contentShape(Rectangle())
-        }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
+        let shown = interactive && (visible || drag?.source == axis || axisMenu == axis)
+        return Button { editingColumnAlignment = false; axisMenu = axis } label: {
+            Canvas { context, _ in
+                for x in [8.0, 12.0] { for y in [6.0, 10.0, 14.0] {
+                    context.fill(Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)), with: .color(.sub))
+                } }
+            }.frame(width: 20, height: 20)
+                .rotationEffect(isRow(axis) ? .zero : .degrees(90)).contentShape(Rectangle())
+        }.buttonStyle(QuietButton(showsPointer: false))
+            .background(TablePointer(cursor: shown ? (drag?.source == axis ? .closedHand : .openHand) : nil))
             .help(label + " · 拖动排序").accessibilityLabel(label)
             .simultaneousGesture(DragGesture(minimumDistance: 5, coordinateSpace: .named(gridCoordinates))
                 .updating($dragging) { _, active, _ in active = true }
@@ -336,7 +350,7 @@ struct DocumentTableView: View {
             .popover(isPresented: Binding(get: { axisMenu == axis }, set: { if !$0 { axisMenu = nil } }), arrowEdge: isRow(axis) ? .leading : .top) {
                 structureMenu(axis)
             }
-            .opacity(interactive && (visible || drag?.source == axis || axisMenu == axis) ? 1 : 0)
+            .opacity(shown ? 1 : 0)
             .allowsHitTesting(interactive && visible).accessibilityHidden(!interactive || !visible)
     }
 
@@ -344,9 +358,8 @@ struct DocumentTableView: View {
         let index = point.column
         return Rectangle().fill(resize?.index == index ? Color.actionBlue.opacity(0.7) : .clear)
             .frame(width: 2).frame(width: 8).frame(height: Self.rowHeight).contentShape(Rectangle())
-            .onContinuousHover { phase in
-                if case .active = phase { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
-            }.help("拖动列边界调整宽度")
+            .background(TablePointer(cursor: .resizeLeftRight))
+            .help("拖动列边界调整宽度")
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                 .updating($dragging) { _, active, _ in active = true }
                 .onChanged { value in
@@ -368,27 +381,32 @@ struct DocumentTableView: View {
     private func structureMenu(_ axis: AxisMenu) -> some View {
         let row = isRow(axis), index = axisIndex(axis)
         return ActionMenu(width: 180) {
-            menuAction(row ? "上方插入行" : "左侧插入列", row ? "arrow.up" : "arrow.left") { insert(axis, after: false) }
-            menuAction(row ? "下方插入行" : "右侧插入列", row ? "arrow.down" : "arrow.right") { insert(axis, after: true) }
-            if !row && table.columns.indices.contains(index) {
-                ActionMenuDivider()
+            if !row, editingColumnAlignment, table.columns.indices.contains(index) {
                 ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
                     menuAction(alignment.label, alignment.icon, selected: table.columns[index].alignment == alignment) {
                         session.change("列对齐") { $0.columns[index].alignment = alignment }
                     }
                 }
-            }
-            ActionMenuDivider()
-            menuAction(row ? "删除行" : "删除列", "trash", destructive: true) {
-                session.clearSelection()
-                session.change(row ? "删除表格行" : "删除表格列") {
-                    if row { $0.removeRow(at: index) } else { $0.removeColumn(at: index) }
+            } else {
+                menuAction(row ? "上方插入行" : "左侧插入列", row ? "arrow.up" : "arrow.left") { insert(axis, after: false) }
+                menuAction(row ? "下方插入行" : "右侧插入列", row ? "arrow.down" : "arrow.right") { insert(axis, after: true) }
+                if !row {
+                    Button { editingColumnAlignment = true } label: {
+                        ActionMenuRow(title: "列对齐", icon: "text.alignleft", indicator: "chevron.right")
+                    }.buttonStyle(QuietButton())
                 }
-            }.disabled(row ? table.rows.count == 1 : table.columns.count == 1)
+                ActionMenuDivider()
+                menuAction(row ? "删除行" : "删除列", "trash", destructive: true) {
+                    session.clearSelection()
+                    session.change(row ? "删除表格行" : "删除表格列") {
+                        if row { $0.removeRow(at: index) } else { $0.removeColumn(at: index) }
+                    }
+                }.disabled(row ? table.rows.count == 1 : table.columns.count == 1)
+            }
         }
     }
 
-    private var settingsMenu: some View {
+    var settingsMenu: some View {
         ActionMenu(width: 216) {
             ForEach(DocumentTable.Style.allCases, id: \.self) { style in
                 menuAction(style.label, "tablecells", selected: table.style == style) { session.change("表格样式") { $0.style = style } }
@@ -398,25 +416,41 @@ struct DocumentTableView: View {
             menuAction("首列表头", "tablecells", selected: table.headerColumn) { session.change("首列表头") { $0.headerColumn.toggle() } }
             menuAction("宽表", "arrow.left.and.right", selected: table.wide) { session.change("表格宽度") { $0.wide.toggle() } }
             menuAction("重置列宽", "arrow.counterclockwise") { session.change("重置列宽") { for i in $0.columns.indices { $0.columns[i].width = 0 } } }
-            ActionMenuDivider()
-            menuAction("复制单元格", "document.on.document", action: session.copy).disabled(session.selected == nil)
-            menuAction("粘贴单元格", "document.on.clipboard", action: pasteSelection)
-            if session.selected != nil {
-                ActionMenuDivider()
+        }
+    }
+
+    @ViewBuilder var cellMenu: some View {
+        switch cellPanel {
+        case .actions:
+            ActionMenu(width: 184) {
                 menuAction("粗体", "bold") { format(.bold) }
                 menuAction("行内代码", "chevron.left.forwardslash.chevron.right") { format(.code) }
                 menuAction("链接", "link") { link = ""; addLink = true }
-                Button { panel = .color } label: { ActionMenuRow(title: "底色", icon: "paintpalette", indicator: "chevron.right") }
+                Button { cellPanel = .color } label: { ActionMenuRow(title: "底色", icon: "paintpalette", indicator: "chevron.right") }
                     .buttonStyle(QuietButton())
-                Button { panel = .alignment } label: { ActionMenuRow(title: "单元格对齐", icon: "text.alignleft", indicator: "chevron.right") }
+                Button { cellPanel = .alignment } label: { ActionMenuRow(title: "对齐", icon: "text.alignleft", indicator: "chevron.right") }
                     .buttonStyle(QuietButton())
-                menuAction("清空内容", "eraser", destructive: true) { session.updateCells("清空单元格") { $0.text = ""; $0.runs = [] } }
+                ActionMenuDivider()
+                menuAction("复制", "document.on.document", action: session.copy)
+                menuAction("粘贴", "document.on.clipboard", action: pasteSelection)
+                menuAction("清空", "eraser", destructive: true) { session.updateCells("清空单元格") { $0.text = ""; $0.runs = [] } }
+            }
+        case .color:
+            ColorPalette(title: "单元格底色", current: selectedColor, fallback: .shell) { color in
+                session.updateCells("单元格底色") { $0.color = color }; session.cellMenu = nil
+            }
+        case .alignment:
+            ActionMenu(width: 180) {
+                ForEach(DocumentTable.Alignment.allCases, id: \.self) { alignment in
+                    menuAction(alignment.label, alignment.icon) { session.updateCells("单元格对齐") { $0.alignment = alignment } }
+                }
+                menuAction("使用列对齐", "arrow.counterclockwise") { session.updateCells("单元格对齐") { $0.alignment = nil } }
             }
         }
     }
 
     private func menuAction(_ title: String, _ icon: String, selected: Bool = false, destructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button { axisMenu = nil; panel = nil; action() } label: {
+        Button { axisMenu = nil; session.settingsVisible = false; session.cellMenu = nil; action() } label: {
             ActionMenuRow(title: title, icon: icon, indicator: selected ? "checkmark" : nil, destructive: destructive)
         }.buttonStyle(QuietButton())
     }

@@ -58,6 +58,8 @@ struct TableCellEditor: NSViewRepresentable {
         editor.textContainer?.lineFragmentPadding = 0
         editor.textContainerInset = NSSize(width: 8, height: 8)
         editor.isContinuousSpellCheckingEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.enabledTextCheckingTypes = 0
         editor.isGrammarCheckingEnabled = false
         editor.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         scroll.documentView = editor
@@ -98,6 +100,13 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func resetCursorRects() {
+        guard isEditable else { return }
+        // Leave the range-selection strip and the resize boundary to their own controls.
+        let region = bounds.insetBy(dx: 8, dy: 4).intersection(visibleRect)
+        if !region.isEmpty { addCursorRect(region, cursor: .iBeam) }
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard isEditable, let input else { return }
         if event.modifierFlags.contains(.shift), let anchor = input.session.anchor, anchor != input.position {
@@ -108,6 +117,15 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         // AppKit places the caret at the click and tracks text selection without swapping views.
         super.mouseDown(with: event)
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard isEditable, let input else { return nil }
+        if hasMarkedText() { return super.menu(for: event) }
+        input.session.openCellMenu(at: input.position)
+        return nil
+    }
+
+    func textView(_ textView: NSTextView, shouldSetSpellingState value: Int, range affectedCharRange: NSRange) -> Int { 0 }
 
     override func scrollWheel(with event: NSEvent) {
         // A wheel over a cell should still move the table/document, not an inner editor.
@@ -144,6 +162,9 @@ final class TableCellText: NSTextView, NSTextViewDelegate {
         let ink = NSColor(Color.ink)
         textColor = ink
         textStorage?.setAttributedString(current)
+        if current.length > 0 {
+            layoutManager?.removeTemporaryAttribute(.spellingState, forCharacterRange: NSRange(location: 0, length: current.length))
+        }
         setSelectedRange(NSRange(location: location, length: min(selection.length, current.length - location)))
         var defaults = TableCellTypography.attributed(.init(" "), header: input.header, alignment: input.alignment).attributes(at: 0, effectiveRange: nil)
         if current.length > 0 { defaults = current.attributes(at: max(0, min(location - 1, current.length - 1)), effectiveRange: nil) }

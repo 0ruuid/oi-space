@@ -58,7 +58,8 @@ struct ParagraphEditor: NSViewRepresentable {
         }
         scroll.tile()
         let env = ProcessInfo.processInfo.environment
-        if env["APP_PAGE"] == "document-table-editing", env["APP_SNAPSHOT"]?.hasPrefix("/tmp/") == true,
+        if ["document-table-editing", "document-table-settings", "document-table-cell-menu"].contains(env["APP_PAGE"] ?? ""),
+           env["APP_SNAPSHOT"]?.hasPrefix("/tmp/") == true,
            env["APP_STORE"]?.hasPrefix("/tmp/") == true {
             DispatchQueue.main.async { [weak editor] in editor?.focusFirstTableForSnapshot() }
         }
@@ -321,7 +322,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let x = readingEdge + 4 - DocumentTableView.sideGutter
         let width = max(1, bounds.width - 2 * x)
         let frame = NSRect(x: x, y: line.fragment.minY, width: width, height: DocumentTableView.height(table))
-        if hosted.view.frame != frame { hosted.view.frame = frame }
+        if hosted.view.frame != frame {
+            hosted.view.frame = frame
+            window?.invalidateCursorRects(for: self)
+        }
     }
 
     private var selectedTable: TableInteraction? {
@@ -419,7 +423,9 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             if let view = embeds[block.id]?.view, view.frame != frame { view.frame = frame }
         }
         for id in Set(embeds.keys).subtracting(active) { embeds.removeValue(forKey: id)?.view.removeFromSuperview() }
-        for id in Set(tables.keys).subtracting(activeTables) { tables.removeValue(forKey: id)?.view.removeFromSuperview() }
+        let removedTables = Set(tables.keys).subtracting(activeTables)
+        for id in removedTables { tables.removeValue(forKey: id)?.view.removeFromSuperview() }
+        if !removedTables.isEmpty { window?.invalidateCursorRects(for: self) }
     }
 
     private func editEmbed(_ id: UUID) {
@@ -448,14 +454,34 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     private var hasEditorMenu: Bool { slashPanel != nil || formattingPanel != nil || blockMenu != nil }
 
+    func textCursorRegions() -> [NSRect] {
+        // The underlying NSTextView must never register its I-beam over a hosted table.
+        let visible = visibleRect
+        var origin = visible.minY
+        var regions: [NSRect] = []
+        for table in tables.values.map(\.view.frame).sorted(by: { $0.minY < $1.minY }) {
+            let gapEnd = min(visible.maxY, table.minY)
+            if gapEnd > origin {
+                regions.append(NSRect(x: visible.minX, y: origin, width: visible.width, height: gapEnd - origin))
+            }
+            origin = max(origin, table.maxY)
+        }
+        if origin < visible.maxY {
+            regions.append(NSRect(x: visible.minX, y: origin, width: visible.width, height: visible.maxY - origin))
+        }
+        return regions
+    }
+
     override func resetCursorRects() {
-        if isInteractive { super.resetCursorRects() }
+        guard isInteractive else { return }
+        if tables.isEmpty { super.resetCursorRects() }
+        else { for rect in textCursorRegions() { addCursorRect(rect, cursor: .iBeam) } }
     }
 
     override func cursorUpdate(with event: NSEvent) {
         guard isInteractive else { return }
         let point = convert(event.locationInWindow, from: nil)
-        if !hasEditorMenu, tables.values.contains(where: { $0.view.frame.contains(point) }) { return }
+        if !hasEditorMenu, tables.values.contains(where: { $0.view.frame.minY <= point.y && point.y < $0.view.frame.maxY }) { return }
         if hasEditorMenu, blockMenu?.frame.contains(point) != true { NSCursor.arrow.set() }
         else if isEmbedGutter(at: point) { NSCursor.arrow.set() }
         else if (!codeTools.isHidden && codeTools.frame.contains(point)) || blockMenu?.frame.contains(point) == true {
@@ -989,7 +1015,16 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     func focusBody() { _ = window?.makeFirstResponder(self) }
 
-    func focusFirstTableForSnapshot() { tables.values.first?.session.select(.init(row: 1, column: 0)) }
+    func focusFirstTableForSnapshot() {
+        guard let session = tables.values.first?.session else { return }
+        let cell = DocumentTable.Position(row: 1, column: 0)
+        session.select(cell)
+        switch ProcessInfo.processInfo.environment["APP_PAGE"] {
+        case "document-table-settings": session.settingsVisible = true
+        case "document-table-cell-menu": session.openCellMenu(at: cell)
+        default: break
+        }
+    }
 
     func showMenuForSnapshot() {
         guard !last.blocks.isEmpty else { return }

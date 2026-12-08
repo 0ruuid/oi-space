@@ -62,7 +62,7 @@ enum SnapshotFixture {
             switch page {
             case "no-tabs":
                 if let tab = example.activeTab { example.closeTab(tab) }
-            case "document-table", "document-table-editing", "document-table-wide":
+            case "document-table", "document-table-editing", "document-table-wide", "document-table-settings", "document-table-cell-menu":
                 if let i = example.nodes.firstIndex(where: { $0.id == example.selection }) {
                     var table = DocumentTable(rows: 4)
                     _ = table.fill([["交付内容", "负责人", "进度"], ["首页校对", "林晓", "75%"],
