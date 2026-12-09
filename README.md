@@ -14,9 +14,9 @@ OiSpace 是一款原生 macOS 项目工作空间，用于编写块文档和管�
 
 ## 界面预览
 
-![OiSpace 任务看板：目录树、任务列、优先级和进度](docs/images/board.png)
+![OiSpace 浅色任务看板：北岸展览的四个任务列、类型标签和进度](docs/images/board.png)
 
-![OiSpace 块文档：同一目录中的项目说明，包含列表、待办和代码](docs/images/document.png)
+![OiSpace 深色块文档：北岸展览的上线手册，包含表格、待办和行内代码](docs/images/document.png)
 
 ## 功能
 
