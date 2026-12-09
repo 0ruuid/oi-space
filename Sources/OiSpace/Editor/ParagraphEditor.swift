@@ -654,6 +654,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         if event.type == .scrollWheel { for table in tables.values { table.session.editor?.closeSelectionFormatting() } }
         guard event.window === window else { return false }
         let point = convert(event.locationInWindow, from: nil)
+        if event.type == .scrollWheel { closeBlockMenu() }
         let hitTable = tables.values.first { $0.view.frame.contains(point) && visibleRect.contains(point) }
         let insideEmbed = visibleRect.contains(point) && embeds.values.contains { $0.view.frame.contains(point) }
         if !hasEditorMenu, event.type == .leftMouseDown, !event.modifierFlags.contains(.control),
@@ -754,7 +755,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     override func keyDown(with event: NSEvent) {
         guard isInteractive else { return }
-        if event.keyCode == 53, blockMenu != nil { closeBlockMenu(); return }
+        if blockMenu != nil {
+            closeBlockMenu()
+            if event.keyCode == 53 { return }
+        }
         if event.keyCode == 53, formattingPanel != nil { closeFormatting(); return }
         if event.keyCode == 53, dragSource != nil { cancelBlockDrag(); return }
         if !hasMarkedText(), let table = selectedTable, let cell = table.selected {
@@ -1702,8 +1706,18 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             }
         }
     }
+    override func rightMouseDown(with event: NSEvent) {
+        showTextContextMenu(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
+
     override func mouseDown(with event: NSEvent) {
         guard isInteractive else { return }
+        if event.modifierFlags.contains(.control) {
+            showTextContextMenu(at: convert(event.locationInWindow, from: nil))
+            return
+        }
         closeFormatting(); closeBlockMenu()
         let point = convert(event.locationInWindow, from: nil)
         if !hasMarkedText(), let index = hoveredBlock(at: point), let lines = blockLines(index, start: start(of: index)) {
@@ -1935,7 +1949,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
     }
 
-    private func showBlockActions(at index: Int, from anchor: NSView? = nil) {
+    private func showBlockActions(at index: Int, from anchor: NSView? = nil, atPointer point: NSPoint? = nil) {
         guard last.blocks.indices.contains(index), !hasMarkedText() else { return }
         let available = last.blocks.count
         let kind = last.blocks[index].kind
@@ -1945,7 +1959,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let asset = last.blocks[index].embed
         let external = asset?.source ?? asset?.file.flatMap(attachmentURL)
         let height: CGFloat = 205 + (code ? 32 : 0) + (convertsToText ? 32 : 0) + (external == nil ? 0 : 32)
-        presentBlockMenu(from: anchor ?? moveHandle, width: 200, height: height) {
+        let source = anchor ?? moveHandle
+        guard point != nil || !source.isHidden else { return }
+        let frame = point.map { NSRect(origin: $0, size: .zero) } ?? convert(source.bounds, from: source)
+        presentBlockMenu(at: frame, width: 200, height: height) {
             ActionMenu(heading: "区块操作", width: 200) {
                 Button { [weak self] in self?.closeBlockMenu(); self?.moveBlock(index, to: index - 1) } label: {
                     ActionMenuRow(title: "上移", icon: "arrow.up")
@@ -2004,17 +2021,66 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         apply(next, name: "复制区块")
     }
 
+    private func showTextContextMenu(at point: NSPoint) {
+        guard isInteractive, !hasMarkedText(), visibleRect.contains(point) else { return }
+        if let index = row(at: point), last.blocks[index].kind.isAtomic {
+            if last.blocks[index].kind == .embed { showBlockActions(at: index, atPointer: point) }
+            return
+        }
+        guard !last.blocks.isEmpty, let window, window.makeFirstResponder(self) else { return }
+        for table in tables.values { table.session.clearSelection() }
+        closeFormatting(); closeLinkMenu(); closeMenu(); closeBlockMenu(); positionGutter(at: nil)
+        let location = min(characterIndexForInsertion(at: point), (string as NSString).length)
+        let old = selectedRange()
+        if !NSLocationInRange(location, old) { setSelectedRange(NSRange(location: location, length: 0)) }
+        let hasSelection = selectedRange().length > 0
+        let rich = hasSelection && last.blocks[BlockEdit.blockLocation(in: last.blocks, offset: selectedRange().location).index].kind != .code
+        let width: CGFloat = 192
+        presentBlockMenu(at: NSRect(origin: point, size: .zero), width: width, height: rich ? 241 : 104) {
+            ActionMenu(width: width) { [weak self] in
+                Button { [weak self] in self?.closeBlockMenu(); self?.cut(nil) } label: {
+                    ActionMenuRow(title: "剪切", icon: "scissors", trailing: "⌘X")
+                }.buttonStyle(QuietButton()).disabled(!hasSelection)
+                Button { [weak self] in self?.closeBlockMenu(); self?.copy(nil) } label: {
+                    ActionMenuRow(title: "复制", icon: "document.on.document", trailing: "⌘C")
+                }.buttonStyle(QuietButton()).disabled(!hasSelection)
+                Button { [weak self] in self?.closeBlockMenu(); self?.paste(nil) } label: {
+                    ActionMenuRow(title: "粘贴", icon: "document.on.clipboard", trailing: "⌘V")
+                }.buttonStyle(QuietButton()).disabled(NSPasteboard.general.availableType(from: [.string]) == nil)
+                if rich {
+                    ActionMenuDivider()
+                    self?.textContextFormat("加粗", icon: "bold", shortcut: "⌘B", format: .bold)
+                    self?.textContextFormat("斜体", icon: "italic", shortcut: "⌘I", format: .italic)
+                    self?.textContextFormat("下划线", icon: "underline", shortcut: "⌘U", format: .underline)
+                    self?.textContextFormat("行内代码", icon: "chevron.left.forwardslash.chevron.right", shortcut: "⌘E", format: .inlineCode)
+                }
+            }
+        }
+    }
+
+    private func textContextFormat(_ title: String, icon: String, shortcut: String, format: Block.Format) -> some View {
+        Button { [weak self] in self?.closeBlockMenu(); self?.format(format) } label: {
+            ActionMenuRow(title: title, icon: icon, trailing: shortcut)
+        }.buttonStyle(QuietButton())
+    }
+
     private func presentBlockMenu<Menu: View>(from anchor: NSView, width: CGFloat, height: CGFloat, @ViewBuilder content: () -> Menu) {
-        guard let window, !anchor.isHidden else { return }
+        guard !anchor.isHidden else { return }
+        presentBlockMenu(at: convert(anchor.bounds, from: anchor), width: width, height: height, content: content)
+    }
+
+    private func presentBlockMenu<Menu: View>(at frame: NSRect, width: CGFloat, height: CGFloat, @ViewBuilder content: () -> Menu) {
+        guard let window else { return }
         closeMenu(); closeFormatting(); closeBlockMenu()
         let face = content().clipShape(RoundedRectangle(cornerRadius: Corners.popover))
             .overlay(RoundedRectangle(cornerRadius: Corners.popover).strokeBorder(Color.menuBorder).allowsHitTesting(false))
         let menu = NSHostingView(rootView: AnyView(face.focusEffectDisabled()))
-        let frame = convert(anchor.bounds, from: anchor)
         let viewport = visibleRect
-        let x = min(max(viewport.minX + 4, frame.minX), viewport.maxX - width - 4)
+        let x = max(viewport.minX + 4, min(frame.minX, viewport.maxX - width - 4))
         let below = frame.maxY + 4
-        let y = below + height <= viewport.maxY - 4 ? below : max(viewport.minY + 4, frame.minY - height - 4)
+        let above = frame.minY - height - 4
+        let y = below + height <= viewport.maxY - 4 ? below
+            : above >= viewport.minY + 4 ? above : max(viewport.minY + 4, viewport.maxY - height - 4)
         menu.frame = NSRect(x: x, y: y, width: width, height: height)
         menu.appearance = window.effectiveAppearance
         menu.wantsLayer = true
