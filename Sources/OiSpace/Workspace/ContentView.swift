@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var selectedTask: UUID?
     @State private var requestedTaskField: UUID?
     @State private var markdownEditor: UUID?
+    @State private var propertyMode: BoardPropertyMode?
     @State private var search = ""
     @State private var pagePickerRequest: UUID?
     @FocusState private var focusedSpace: UUID?
@@ -68,7 +69,7 @@ struct ContentView: View {
     }
 
     private var showingDialog: Bool {
-        showingSearch || embedRequest != nil || prompt != nil || deleteRequest != nil || editingNodeIcon != nil
+        showingSearch || embedRequest != nil || prompt != nil || deleteRequest != nil || editingNodeIcon != nil || propertyMode != nil
     }
 
     var body: some View {
@@ -102,13 +103,7 @@ struct ContentView: View {
                     }, rename: { title in
                         guard !title.isEmpty else { return false }
                         return store.editNode(node.id, in: space.id) { $0.title = title; return true }
-                    }, onCreatedField: { field in
-                        let latest = store.data.spaces.first(where: { $0.id == space.id })?.nodes.first(where: { $0.id == node.id })?.board
-                        if let first = latest?.columns.first(where: { !$0.cards.isEmpty })?.cards.first {
-                            requestedTaskField = field.id
-                            showTask(first.id)
-                        }
-                    }).id(node.id)
+                    }, editProperties: { propertyMode = $0 }).id(node.id)
                 } else {
                     emptyPage(space)
                 }
@@ -140,10 +135,11 @@ struct ContentView: View {
                 GeometryReader { geo in
                     ZStack {
                         OverlayBackdrop(dimmed: true) { showTask(nil) }
-                        TaskPage(board: board, id: task, change: { edit in editBoard(node, in: space, edit) }, showTask: showTask, requestedField: requestedTaskField)
+                        TaskPage(board: board, id: task, change: { edit in editBoard(node, in: space, edit) }, showTask: showTask, requestedField: requestedTaskField, editProperties: { propertyMode = $0 })
                             .frame(width: min(720, geo.size.width - 64), height: min(600, geo.size.height - 88))
                             .background(Color.page, in: RoundedRectangle(cornerRadius: Corners.panel))
                             .clipShape(RoundedRectangle(cornerRadius: Corners.panel))
+                            .contentShape(Rectangle())
                             .shadow(color: .black.opacity(0.20), radius: 24, y: 8)
                             .accessibilityAddTraits(.isModal)
                             .onExitCommand { showTask(nil) }
@@ -160,7 +156,8 @@ struct ContentView: View {
         .background(PageTabKeys(perform: handleTabKey))
         .actionMenuOverlay()
         .interactionBlocked(showingDialog)
-        .overlay { workspaceDialog(space) }
+        .transformEnvironment(\.holdsMenuBackgroundAppearance) { $0 = $0 || propertyMode != nil }
+        .overlay { workspaceDialog(space, node: node) }
         .onAppear {
             if snapshot("space-create") { createWorkspace() }
             if snapshot("search") { openPageSearch() }
@@ -173,6 +170,7 @@ struct ContentView: View {
             if snapshot("embed-insert") { embedRequest = EmbedRequest(kind: .image) }
             if snapshot("video-insert") { embedRequest = EmbedRequest(kind: .video) }
             if snapshot("editor-collapsed") { sidebar = false }
+            if snapshot("properties") { propertyMode = .create }
             if snapshot("detail") || snapshot("property-date") { selectedTask = node?.board?.columns.first?.cards.first?.id }
             if snapshot("markdown-source") || snapshot("markdown-preview") { markdownEditor = node?.id }
         }
@@ -190,8 +188,18 @@ struct ContentView: View {
         } message: { Text(store.error ?? "") }
     }
 
-    @ViewBuilder private func workspaceDialog(_ space: Library.Space?) -> some View {
-        if showingSearch {
+    @ViewBuilder private func workspaceDialog(_ space: Library.Space?, node: Library.Node?) -> some View {
+        if let space, let node, let board = node.board, let propertyMode {
+            BoardProperties(fields: board.fields, mode: propertyMode, change: { edit in editBoard(node, in: space, edit) },
+                            close: { self.propertyMode = nil }) { field in
+                if let id = selectedTask, board.location(of: id) != nil {
+                    requestedTaskField = field.id
+                } else if let first = board.columns.first(where: { !$0.cards.isEmpty })?.cards.first {
+                    showTask(first.id)
+                    requestedTaskField = field.id
+                }
+            }.id(node.id)
+        } else if showingSearch {
             DismissiblePanel(upper: true, close: closePageSearch) { searchSheet(space) }
         } else if let request = embedRequest {
             DismissiblePanel(close: { embedRequest = nil }) {
@@ -239,7 +247,7 @@ struct ContentView: View {
     }
 
     private func showTask(_ id: UUID?) {
-        if id == nil { requestedTaskField = nil }
+        if id != selectedTask || id == nil { requestedTaskField = nil }
         withAnimation(reduceMotion ? nil : Motion.reveal) { selectedTask = id }
     }
 
@@ -311,7 +319,7 @@ struct ContentView: View {
     }
 
     private func resetPageOverlays() {
-        selectedTask = nil; requestedTaskField = nil; markdownEditor = nil; editingNodeIcon = nil
+        selectedTask = nil; requestedTaskField = nil; propertyMode = nil; markdownEditor = nil; editingNodeIcon = nil
     }
 
     private func select(_ id: UUID?, in space: Library.Space, inNewTab: Bool = false) {

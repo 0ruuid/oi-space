@@ -7,7 +7,6 @@ struct PropertyValueLabel<Content: View>: View {
     var body: some View {
         HStack(spacing: 8) {
             content()
-            Spacer(minLength: 0)
             if chevron { Image(systemName: "chevron.down").font(.system(size: 8, weight: .medium)).foregroundStyle(Color.sub) }
         }.font(.system(size: 13)).padding(.horizontal, 8).frame(minHeight: 32).contentShape(Rectangle())
     }

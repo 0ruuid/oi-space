@@ -11,12 +11,11 @@ struct BoardPage: View {
     let change: ((inout Board) -> Bool) -> Bool
     let requestDelete: (BoardRemoval) -> Void
     let rename: (String) -> Bool
-    let onCreatedField: (Board.Field) -> Void
+    let editProperties: (BoardPropertyMode) -> Void
     @Binding var selection: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var adding: UUID?
     @State private var draft = ""
-    @State private var fieldSheet: PropertySheet?
     @Environment(\.isEnabled) private var isEnabled
     @State private var hoveredCard: UUID?
     @State private var searching = false
@@ -39,7 +38,6 @@ struct BoardPage: View {
         var target: Target?
     }
     private struct Target: Equatable { var column: UUID; var before: UUID? }
-    private enum PropertySheet: String, Identifiable { case list, create; var id: Self { self } }
     private enum ColumnPanel: Identifiable {
         case add, rename(Board.Column)
         var id: String { switch self { case .add: "add"; case .rename: "rename" } }
@@ -49,13 +47,12 @@ struct BoardPage: View {
         static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) { value.merge(nextValue(), uniquingKeysWith: { _, new in new }) }
     }
 
-    init(board: Board, title: String, selection: Binding<UUID?>, change: @escaping ((inout Board) -> Bool) -> Bool, requestDelete: @escaping (BoardRemoval) -> Void, rename: @escaping (String) -> Bool, onCreatedField: @escaping (Board.Field) -> Void) {
-        self.onCreatedField = onCreatedField
+    init(board: Board, title: String, selection: Binding<UUID?>, change: @escaping ((inout Board) -> Bool) -> Bool, requestDelete: @escaping (BoardRemoval) -> Void, rename: @escaping (String) -> Bool, editProperties: @escaping (BoardPropertyMode) -> Void) {
+        self.editProperties = editProperties
         self.board = board; self.title = title; self.change = change; self.requestDelete = requestDelete; self.rename = rename
         _selection = selection
         let env = ProcessInfo.processInfo.environment
         if env["APP_SNAPSHOT"] != nil {
-            if env["APP_PAGE"] == "properties" { _fieldSheet = State(initialValue: .create) }
             if env["APP_PAGE"] == "composer" { _adding = State(initialValue: board.columns.first?.id) }
         }
     }
@@ -66,10 +63,6 @@ struct BoardPage: View {
                 if !enabled { searchFocused = false; addingFocus = false; focusedCard = nil; hoveredCard = nil }
             }
             .sheet(item: $columnPanel) { renderColumnPanel($0).focusEffectDisabled().background(NativeFocusAppearance()) }
-            .sheet(item: $fieldSheet) { mode in
-                BoardProperties(fields: board.fields, creating: mode == .create, change: change, close: { fieldSheet = nil }, onCreated: onCreatedField)
-                    .actionMenuOverlay().focusEffectDisabled().background(NativeFocusAppearance())
-            }
     }
 
     private func showTask(_ id: UUID?) {
@@ -152,13 +145,7 @@ struct BoardPage: View {
                 withAnimation(reduceMotion ? nil : Motion.reveal) { searching.toggle() }
                 if searching { searchFocused = true } else { query = "" }
             }
-            ActionMenuButton(accessibilityTitle: "视图设置") { toolbarIcon("slider.horizontal.3") } items: { close in
-                ActionMenu(width: 184) {
-                    Button { close(); fieldSheet = .list } label: {
-                        ActionMenuRow(title: "任务属性", icon: "slider.horizontal.3", indicator: "chevron.right")
-                    }.buttonStyle(QuietButton())
-                }
-            }
+            IconButton(icon: "slider.horizontal.3", label: "任务属性") { editProperties(.list) }
             if let first = board.columns.first {
                 HStack(spacing: 0) {
                     Button { startCard(in: first.id, scroll: true) } label: {
@@ -459,10 +446,12 @@ struct InlineValue: View {
     var validate: (String) -> Bool = { _ in true }
     var invalidMessage = "无效数值"
     var focusOnRequest = false
+    var quiet = false
     let commit: (String) -> Void
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.holdsMenuBackgroundAppearance) private var holdsAppearance
     @State private var draft = ""
+    @State private var hovered = false
     @FocusState private var focus: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -471,11 +460,11 @@ struct InlineValue: View {
                     Text(draft.isEmpty ? placeholder : draft)
                         .foregroundStyle(draft.isEmpty ? Color.placeholderInk : Color.ink).lineLimit(1)
                     Spacer(minLength: 0)
-                }.valueSurface(title: title, titleSize: titleSize, focused: false)
+                }.valueSurface(title: title, titleSize: titleSize, focused: false, quiet: quiet)
             } else {
                 TextField(placeholder, text: $draft, prompt: Text(placeholder).foregroundStyle(Color.placeholderInk))
                     .textFieldStyle(.plain)
-                    .valueSurface(title: title, titleSize: titleSize, focused: focus)
+                    .valueSurface(title: title, titleSize: titleSize, focused: focus, quiet: quiet && !hovered)
                     .overlay {
                         if !title && focus { RoundedRectangle(cornerRadius: Corners.control).strokeBorder(Color.sub.opacity(0.36)).allowsHitTesting(false) }
                     }
@@ -489,6 +478,7 @@ struct InlineValue: View {
             }
             if !validate(draft) { Text(invalidMessage).font(.caption2).foregroundStyle(.red) }
         }
+        .onHover { hovered = $0 }
         .onAppear { draft = value; if focusOnRequest && isEnabled { focus = true } }
         .onChange(of: isEnabled) { _, enabled in if !enabled { focus = false } }
         .onChange(of: value) { _, v in if !focus { draft = v } }
@@ -501,11 +491,11 @@ struct InlineValue: View {
 }
 
 private extension View {
-    func valueSurface(title: Bool, titleSize: CGFloat, focused: Bool) -> some View {
+    func valueSurface(title: Bool, titleSize: CGFloat, focused: Bool, quiet: Bool) -> some View {
         font(title ? .system(size: titleSize, weight: .bold) : .system(size: 13))
             .tracking(title ? -0.6 : 0)
             .padding(.horizontal, title ? 0 : 8).frame(minHeight: title ? 36 : 28)
-            .background(title ? Color.clear : focused ? Color.card : Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
+            .background(title ? Color.clear : focused ? Color.card : quiet ? Color.clear : Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
     }
 }
 

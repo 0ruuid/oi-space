@@ -21,55 +21,97 @@ extension Board.Field.Kind {
         case .url: "link"; case .email: "envelope"; case .phone: "phone"
         }
     }
-    static let groups: [(String, [Self])] = [
-        ("常用", [.text, .choice, .multiChoice, .number, .date, .checkbox]),
-        ("任务", [.progress, .rating, .checklist, .dateRange, .duration]),
-        ("其他", [.url, .email, .phone, .currency, .percent])
+    static let pickerOrder: [Self] = [
+        .text, .choice, .multiChoice, .number, .date, .dateRange, .checkbox, .progress,
+        .rating, .checklist, .duration, .percent, .url, .email, .phone, .currency
     ]
 }
 
+enum BoardPropertyMode {
+    case list, create, edit(UUID)
+}
+
+/// Both the board and the task detail edit the same board-wide definitions here.
 struct BoardProperties: View {
     let fields: [Board.Field]
+    let mode: BoardPropertyMode
     let change: ((inout Board) -> Bool) -> Bool
     let close: () -> Void
     let onCreated: (Board.Field) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft: Board.Field?
-    @State private var options = ""
+    @State private var options: [Option] = []
+    @State private var isNew: Bool
+    @State private var deleting = false
+    @State private var editorHeight: CGFloat?
     @FocusState private var nameFocus: Bool
+    @FocusState private var focusedOption: UUID?
 
-    init(fields: [Board.Field], creating: Bool, change: @escaping ((inout Board) -> Bool) -> Bool, close: @escaping () -> Void, onCreated: @escaping (Board.Field) -> Void = { _ in }) {
-        self.fields = fields; self.change = change; self.close = close; self.onCreated = onCreated
-        if creating { _draft = State(initialValue: Board.Field("", .text, visible: true)) }
+    private struct Option: Identifiable {
+        let id = UUID()
+        var original: String? = nil
+        var title = ""
+    }
+
+    init(fields: [Board.Field], mode: BoardPropertyMode, change: @escaping ((inout Board) -> Bool) -> Bool,
+         close: @escaping () -> Void, onCreated: @escaping (Board.Field) -> Void) {
+        self.fields = fields; self.mode = mode; self.change = change; self.close = close; self.onCreated = onCreated
+        let initial: Board.Field? = switch mode {
+        case .list: nil
+        case .create: Board.Field("", .text)
+        case .edit(let id): fields.first { $0.id == id }
+        }
+        _draft = State(initialValue: initial)
+        if case .create = mode { _isNew = State(initialValue: true) }
+        else { _isNew = State(initialValue: false) }
+        _options = State(initialValue: initial?.options.map { Option(original: $0, title: $0) } ?? [])
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(draft == nil ? "任务属性" : isNew ? "新建属性" : "编辑属性").font(.system(size: 16, weight: .semibold))
-                Spacer()
-                if draft != nil {
-                    Button(isNew ? "确认" : "保存", action: save).buttonStyle(QuietButton(hoverFill: .tintBlue))
-                        .foregroundStyle(Color.actionBlue).disabled(!canSave)
+        GeometryReader { geometry in
+            DismissiblePanel(close: close) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        if draft != nil && showsList {
+                            IconButton(icon: "chevron.left", label: "返回任务属性") { draft = nil }
+                        }
+                        Text(draft == nil ? "任务属性" : isNew ? "新建属性" : "编辑属性")
+                            .font(.system(size: 16, weight: .semibold))
+                        Spacer()
+                        IconButton(icon: "xmark", label: "关闭属性") { close() }
+                    }.padding(.horizontal, 16).frame(height: 48)
+                    if let field = draft {
+                        ScrollView {
+                            editor(field)
+                                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { editorHeight = $0 }
+                        }
+                        .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
+                        .frame(height: min(editorHeight ?? (isNew ? 260 : 144), max(120, geometry.size.height - 128)))
+                        footer
+                    } else { list }
+                }.frame(width: 432)
+            }
+            .actionMenuOverlay()
+            .interactionBlocked(deleting)
+            .opacity(deleting ? 0 : 1)
+            .overlay {
+                if deleting, let id = draft?.id, let field = fields.first(where: { $0.id == id }) {
+                    DeleteConfirmation(kind: "属性", title: field.title, consequence: "此看板中所有任务的该属性值都会删除。",
+                                       close: { deleting = false }) {
+                        guard change({ $0.removeField(id) }) else { return }
+                        deleting = false
+                        leaveEditor()
+                    }
                 }
-                IconButton(icon: "xmark", label: "关闭属性") { close() }.keyboardShortcut(.cancelAction)
-            }.padding(.horizontal, 16).frame(height: 48)
-            Rectangle().fill(Color.rule).frame(height: 1)
-            if let field = draft { editor(field) } else { list }
-        }.frame(width: 464).background(Color.page)
+            }
+        }
     }
 
-    private var isNew: Bool { draft.map { d in !fields.contains { $0.id == d.id } } ?? false }
+    private var showsList: Bool { if case .list = mode { true } else { false } }
     private var name: String { draft?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-    private var parsedOptions: [String] {
-        var seen: Set<String> = []
-        return options.split { $0 == "," || $0 == "，" || $0.isNewline }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && seen.insert($0).inserted }
-    }
-    private var canSave: Bool { !name.isEmpty }
 
     private var list: some View {
-        VStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             if !fields.isEmpty {
                 ScrollView {
                     ReorderRows(items: fields, title: \.title, move: { source, target, after in
@@ -78,80 +120,132 @@ struct BoardProperties: View {
                         }
                     }) { field in
                         HStack(spacing: 4) {
-                            Button { edit(field) } label: { ActionMenuRow(title: field.title, icon: field.kind.icon, trailing: field.kind.label) }
-                                .buttonStyle(QuietButton())
-                            IconButton(icon: field.visible ? "eye" : "eye.slash", label: field.visible ? "隐藏卡面：\(field.title)" : "显示卡面：\(field.title)") {
+                            Button { edit(field) } label: {
+                                ActionMenuRow(title: field.title, icon: field.kind.icon, trailing: field.kind.label, indicator: "chevron.right")
+                            }.buttonStyle(QuietButton()).help("编辑\(field.title)")
+                            IconButton(icon: field.visible ? "eye" : "eye.slash", label: field.visible ? "从卡片隐藏：\(field.title)" : "在卡片显示：\(field.title)") {
                                 _ = change { b in
                                     guard let i = b.fields.firstIndex(where: { $0.id == field.id }) else { return false }
                                     b.fields[i].visible.toggle(); return true
                                 }
                             }
                         }
-                    }.padding(.horizontal, 8).padding(.vertical, 4)
-                }.frame(height: CGFloat(min(9, fields.count) * 40 + 8))
+                    }
+                }.scrollIndicators(.hidden).frame(height: CGFloat(min(7, fields.count) * 40 - 4))
             }
-            Button { edit(Board.Field("", .text, visible: true)) } label: { ActionMenuRow(title: "新建属性", icon: "plus") }
-                .buttonStyle(QuietButton()).padding(8)
-        }
+            Button { edit(Board.Field("", .text), creating: true) } label: { ActionMenuRow(title: "新建属性", icon: "plus") }
+                .buttonStyle(QuietButton())
+        }.padding(.horizontal, 12).padding(.bottom, 12)
     }
 
     private func editor(_ field: Board.Field) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField("属性名称", text: Binding(get: { draft?.title ?? "" }, set: { draft?.title = $0 }), prompt: Text("属性名称").foregroundStyle(Color.placeholderInk))
-                .textFieldStyle(.plain).font(.system(size: 14)).padding(8)
-                .background(Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
-                .overlay(RoundedRectangle(cornerRadius: Corners.control).strokeBorder(nameFocus ? Color.sub.opacity(0.42) : Color.rule))
-                .focused($nameFocus).onAppear { nameFocus = true }.onSubmit(save)
-            if isNew {
-                ForEach(Board.Field.Kind.groups, id: \.0) { group in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(group.0).font(.system(size: 11, weight: .medium)).foregroundStyle(Color.sub)
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
-                            ForEach(group.1, id: \.self) { kind in
-                                Button { draft?.kind = kind } label: {
-                                    Label(kind.label, systemImage: kind.icon).font(.system(size: 12)).lineLimit(1)
-                                        .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 32, alignment: .leading).contentShape(Rectangle())
-                                        .background(field.kind == kind ? Color.tintBlue : Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
-                                        .foregroundStyle(field.kind == kind ? Color.actionBlue : Color.ink)
-                                }.buttonStyle(QuietButton(hoverFill: .tintBlue)).accessibilityAddTraits(field.kind == kind ? .isSelected : [])
-                            }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("名称").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.sub)
+                    Spacer()
+                    if !isNew {
+                        Label(field.kind.label, systemImage: field.kind.icon)
+                            .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.sub)
+                            .padding(.horizontal, 8).frame(height: 24)
+                            .background(Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
+                    }
+                }
+                TextField("属性名称", text: Binding(get: { draft?.title ?? "" }, set: { draft?.title = $0 }))
+                    .textFieldStyle(.plain).font(.system(size: 14)).sheetFieldSurface()
+                    .focused($nameFocus).onAppear { nameFocus = true }.onSubmit(save)
+            }
+            if isNew { kindPicker(field.kind) }
+            if field.kind.hasOptions { optionEditor }
+            if field.kind == .progress {
+                HStack {
+                    Text("默认进度颜色")
+                    Spacer()
+                    PaletteButton(title: "默认进度颜色", value: field.progressColorRGB, fallback: .actionBlue) { draft?.progressColorRGB = $0 }
+                }.font(.system(size: 13))
+            }
+            Toggle("在卡片上显示", isOn: Binding(get: { draft?.visible ?? false }, set: { draft?.visible = $0 }))
+                .font(.system(size: 13)).toggleStyle(.switch).controlSize(.small)
+        }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
+    }
+
+    private func kindPicker(_ selection: Board.Field.Kind) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("类型").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.sub)
+            Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 4) {
+                let kinds = Board.Field.Kind.pickerOrder
+                ForEach(Array(stride(from: 0, to: kinds.count, by: 4)), id: \.self) { start in
+                    GridRow {
+                        ForEach(kinds[start..<min(start + 4, kinds.count)], id: \.self) { kind in
+                            Button { draft?.kind = kind } label: {
+                                Label(kind.label, systemImage: kind.icon).font(.system(size: 12)).lineLimit(1)
+                                    .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                                    .contentShape(Rectangle()).foregroundStyle(kind == selection ? Color.actionBlue : Color.ink)
+                            }.buttonStyle(QuietButton(hoverFill: .picked, fill: kind == selection ? .tintBlue : .clear))
+                                .accessibilityAddTraits(kind == selection ? .isSelected : [])
                         }
                     }
                 }
-            } else { Label(field.kind.label, systemImage: field.kind.icon).font(.system(size: 12)).foregroundStyle(Color.sub) }
-            if field.kind == .progress {
-                HStack {
-                    Text("默认进度颜色").font(.system(size: 12)).foregroundStyle(Color.sub)
-                    Spacer()
-                    PaletteButton(title: "默认进度颜色", value: field.progressColorRGB, fallback: .actionBlue) { draft?.progressColorRGB = $0 }
-                }
             }
-            if field.kind.hasOptions {
-                TextField("选项（逗号分隔）", text: $options).textFieldStyle(.plain).font(.system(size: 13)).padding(8)
-                    .background(Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
-            }
-            HStack {
-                Button("取消") { if isNew { close() } else { draft = nil } }.buttonStyle(QuietButton()).foregroundStyle(Color.sub)
-                Spacer()
-                Toggle("显示在卡面", isOn: Binding(get: { field.visible }, set: { draft?.visible = $0 }))
-                    .toggleStyle(.switch).controlSize(.small)
-            }.font(.system(size: 12))
-        }.padding(16)
+        }
     }
 
-    private func edit(_ field: Board.Field) { draft = field; options = field.options.joined(separator: "，"); nameFocus = true }
+    private var optionEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("选项").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.sub)
+            ForEach($options) { $option in
+                HStack(spacing: 4) {
+                    TextField("选项名称", text: $option.title).textFieldStyle(.plain).sheetFieldSurface()
+                        .focused($focusedOption, equals: option.id)
+                    IconButton(icon: "xmark", label: "移除选项\(option.title)") { options.removeAll { $0.id == option.id } }
+                }.font(.system(size: 13))
+            }
+            Button {
+                let option = Option()
+                options.append(option); focusedOption = option.id
+            } label: { ActionMenuRow(title: "添加选项", icon: "plus") }.buttonStyle(QuietButton())
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            if !isNew {
+                Button { deleting = true } label: {
+                    Label("删除属性", systemImage: "trash").font(.system(size: 13))
+                        .foregroundStyle(Color.red).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                }.buttonStyle(QuietButton(hoverFill: Color.red.opacity(0.10)))
+            }
+            Spacer()
+            SheetButton(title: "取消", action: leaveEditor)
+            SheetButton(title: isNew ? "创建" : "保存", primary: true, action: save).disabled(name.isEmpty)
+        }.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
+    }
+
+    private func leaveEditor() { if showsList { draft = nil } else { close() } }
+
+    private func edit(_ field: Board.Field, creating: Bool = false) {
+        isNew = creating; editorHeight = nil; draft = field; options = field.options.map { Option(original: $0, title: $0) }
+    }
 
     private func save() {
-        guard var field = draft, canSave else { return }
+        guard var field = draft, !name.isEmpty else { return }
         let created = isNew
         field.title = name
-        if field.kind.hasOptions { field.options = parsedOptions }
+        var renames: [String: String] = [:]
+        if field.kind.hasOptions {
+            field.options = []
+            for option in options {
+                let title = option.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { continue }
+                if !field.options.contains(title) { field.options.append(title) }
+                if let original = option.original, title != original { renames[original] = title }
+            }
+        }
         guard change({ board in
-            if let i = board.fields.firstIndex(where: { $0.id == field.id }) { board.fields[i] = field }
-            else { board.fields.append(field) }
-            return true
+            if !created { return board.updateField(field, renamingOptions: renames) }
+            board.fields.append(field); return true
         }) else { return }
-        if created { close(); onCreated(field) } else { draft = nil }
+        if created { close(); onCreated(field) } else { leaveEditor() }
     }
 }
 
@@ -168,9 +262,7 @@ struct BoardFieldEditor: View {
     @FocusState private var checkItemFocus: Bool
 
     var body: some View {
-        editor
-            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-            .background(Color.lane, in: RoundedRectangle(cornerRadius: Corners.control))
+        editor.frame(minHeight: 32, alignment: .leading)
     }
 
     @ViewBuilder private var editor: some View {
@@ -193,7 +285,7 @@ struct BoardFieldEditor: View {
                 Image(systemName: checked ? "checkmark.square.fill" : "square").foregroundStyle(checked ? Color.actionBlue : Color.sub)
                 Text(checked ? "已勾选" : "未勾选").foregroundStyle(checked ? Color.ink : Color.sub)
             }
-        }.buttonStyle(QuietButton(hoverFill: .tintBlue)).accessibilityLabel(field.title)
+        }.buttonStyle(QuietButton()).accessibilityLabel(field.title)
             .accessibilityValue(checked ? "已勾选" : "未勾选").accessibilityAddTraits(checked ? .isSelected : [])
             .focusable(true).focused($checkItemFocus)
             .onChange(of: startEditing, initial: true) { _, active in if active { checkItemFocus = true } }
@@ -202,7 +294,7 @@ struct BoardFieldEditor: View {
     private var textEditor: some View {
         let text = if case .text(let text) = value { text } else { "" }
         return HStack(spacing: 2) {
-            InlineValue(value: text, placeholder: "未填写", label: field.title, focusOnRequest: startEditing) { save($0.isEmpty ? nil : .text($0)) }
+            InlineValue(value: text, placeholder: "未填写", label: field.title, focusOnRequest: startEditing, quiet: true) { save($0.isEmpty ? nil : .text($0)) }
             if let link = link(for: text) {
                 IconButton(icon: "arrow.up.right", label: "打开\(field.kind.label)") { openURL(link) }
             }
@@ -228,18 +320,18 @@ struct BoardFieldEditor: View {
     private var numberEditor: some View {
         let number = if case .number(let n) = value { n.formatted(.number.grouping(.never).precision(.fractionLength(0...8))) } else { "" }
         let unit: String? = switch field.kind { case .currency: "¥"; case .percent: "%"; case .duration: "h"; default: nil }
-        return HStack(spacing: 4) {
-            InlineValue(value: number, placeholder: "未填写", label: field.title, validate: { $0.isEmpty || $0.finiteNumber != nil }, focusOnRequest: startEditing) {
+        return HStack(spacing: 0) {
+            InlineValue(value: number, placeholder: "未填写", label: field.title, validate: { $0.isEmpty || $0.finiteNumber != nil }, focusOnRequest: startEditing, quiet: true) {
                 save($0.finiteNumber.map(Board.Value.number))
-            }
-            if let unit { Text(unit).font(.caption).foregroundStyle(Color.sub) }
+            }.multilineTextAlignment(unit == nil ? .leading : .trailing).frame(width: field.kind == .percent ? 44 : 80)
+            if let unit { Text(unit).font(.system(size: 12)).foregroundStyle(Color.sub).accessibilityHidden(true) }
         }
     }
 
     private var choiceEditor: some View {
         let selected: [String] = switch value { case .choice(let item): [item]; case .multiChoice(let items): items; default: [] }
         let all = field.options + selected.filter { !field.options.contains($0) }
-        return ActionMenuButton(accessibilityTitle: field.title, alignment: .leading, openOnRequest: startEditing, hoverFill: .tintBlue) {
+        return ActionMenuButton(accessibilityTitle: field.title, alignment: .leading, openOnRequest: startEditing, hoverFill: .picked) {
             PropertyValueLabel {
                 if selected.isEmpty { Text("选择选项").foregroundStyle(Color.sub) }
                 else { TagStrip(values: selected, palette: all) }
@@ -285,7 +377,7 @@ struct BoardFieldEditor: View {
         let text: String? = if let span { span.start.formatted(date: .abbreviated, time: .omitted) + " – " + span.end.formatted(date: .abbreviated, time: .omitted) }
                             else { single?.formatted(date: .abbreviated, time: .omitted) }
         return ActionMenuButton(accessibilityTitle: field.title, alignment: .leading,
-                                previewOpen: calendarSnapshot(range), openOnRequest: startEditing, hoverFill: .tintBlue) {
+                                previewOpen: calendarSnapshot(range), openOnRequest: startEditing, hoverFill: .picked) {
             PropertyValueLabel {
                 Image(systemName: field.kind.icon).foregroundStyle(Color.sub).font(.system(size: 12))
                 Text(text ?? (range ? "选择日期范围" : "选择日期")).lineLimit(1).foregroundStyle(text == nil ? Color.sub : Color.ink)
@@ -308,11 +400,14 @@ struct BoardFieldEditor: View {
         let progress = if case .progress(let n) = value { n } else { 0 }
         let base = field.progressColorRGB.map(Color.init(rgb:)) ?? .actionBlue
         return HStack(spacing: 8) {
-            InlineValue(value: value == nil ? "" : String(progress), placeholder: "0–100", label: field.title, validate: { $0.isEmpty || Int($0).map { (0...100).contains($0) } == true }, focusOnRequest: startEditing) {
-                save(Int($0).map(Board.Value.progress))
-            }.frame(width: 60)
-            Text("%").font(.caption).foregroundStyle(Color.sub)
             ProgressSlider(value: progress, color: progressOverride.map(Color.init(rgb:)) ?? base, label: field.title) { save(.progress($0)) }
+                .frame(maxWidth: 176)
+            HStack(spacing: 0) {
+                InlineValue(value: value == nil ? "" : String(progress), placeholder: "—", label: field.title, validate: { $0.isEmpty || Int($0).map { (0...100).contains($0) } == true }, focusOnRequest: startEditing, quiet: true) {
+                    save(Int($0).map(Board.Value.progress))
+                }.multilineTextAlignment(.trailing).frame(width: 44)
+                Text("%").font(.system(size: 12)).foregroundStyle(Color.sub).accessibilityHidden(true)
+            }
             PaletteButton(title: "进度颜色：\(field.title)", value: progressOverride, fallback: base, set: setProgressColor)
         }
     }
@@ -334,7 +429,7 @@ struct BoardFieldEditor: View {
 
     private var checklistEditor: some View {
         let items: [Board.CheckItem] = if case .checklist(let items) = value { items } else { [] }
-        return ActionMenuButton(accessibilityTitle: field.title, alignment: .leading, openOnRequest: startEditing, hoverFill: .tintBlue) {
+        return ActionMenuButton(accessibilityTitle: field.title, alignment: .leading, openOnRequest: startEditing, hoverFill: .picked) {
             PropertyValueLabel {
                 Image(systemName: "checklist").foregroundStyle(Color.sub)
                 Text(items.isEmpty ? "添加清单项" : "\(items.filter(\.checked).count) / \(items.count)")

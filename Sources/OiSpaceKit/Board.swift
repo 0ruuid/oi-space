@@ -75,6 +75,41 @@ public struct Board: Codable, Equatable, Sendable {
         return true
     }
 
+    /// Changing a field's type is not an in-place edit: existing cards may store a different value type.
+    @discardableResult public mutating func updateField(_ field: Field, renamingOptions: [String: String] = [:]) -> Bool {
+        guard let index = fields.firstIndex(where: { $0.id == field.id }), fields[index].kind == field.kind else { return false }
+        fields[index] = field
+        guard field.kind.hasOptions, !renamingOptions.isEmpty else { return true }
+        for c in columns.indices {
+            for i in columns[c].cards.indices {
+                switch columns[c].cards[i].values[field.id] {
+                case .choice(let title):
+                    if let replacement = renamingOptions[title] { columns[c].cards[i].values[field.id] = .choice(replacement) }
+                case .multiChoice(let titles):
+                    var seen: Set<String> = []
+                    let updated = titles.map { renamingOptions[$0] ?? $0 }.filter { seen.insert($0).inserted }
+                    columns[c].cards[i].values[field.id] = .multiChoice(updated)
+                default: break
+                }
+            }
+        }
+        return true
+    }
+
+    /// Removes the definition and only that field's values and progress-color overrides.
+    @discardableResult public mutating func removeField(_ id: UUID) -> Bool {
+        guard let index = fields.firstIndex(where: { $0.id == id }) else { return false }
+        fields.remove(at: index)
+        for c in columns.indices {
+            for i in columns[c].cards.indices {
+                columns[c].cards[i].values[id] = nil
+                columns[c].cards[i].progressColors?[id] = nil
+                if columns[c].cards[i].progressColors?.isEmpty == true { columns[c].cards[i].progressColors = nil }
+            }
+        }
+        return true
+    }
+
     public func location(of card: UUID) -> (column: Int, card: Int)? {
         for (column, list) in columns.enumerated() {
             if let index = list.cards.firstIndex(where: { $0.id == card }) { return (column, index) }
