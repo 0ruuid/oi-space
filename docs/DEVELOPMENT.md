@@ -4,7 +4,7 @@
 
 - `Sources/OiSpace/App.swift`：应用入口、窗口和外观配置。
 - `Sources/OiSpace/Workspace/`：目录树、标签页、工作区切换和应用层存储。
-- `Sources/OiSpace/Editor/`：原生文本编辑器、区块交互、Markdown 界面与媒体嵌入。
+- `Sources/OiSpace/Editor/`：原生文本编辑器、区块交互、Markdown 转换与媒体嵌入。
 - `Sources/OiSpace/Board/`：看板、任务详情和属性编辑。
 - `Sources/OiSpace/UI/`：共用控件、设计样式及窗口适配。
 - `Sources/OiSpace/Development/`：样例快照数据与窗口截图工具。
@@ -74,4 +74,4 @@ swift tools/check-layout.swift "$shots"/*-layout.json
 
 ### 文档表格
 
-`/表格` 或 `/table` 插入表格。表格作为独立区块保存，格内编辑和结构变更共用正文的撤销历史。表格支持 TSV 多格粘贴；超出当前范围时补足行列。Markdown 导出保留列对齐和行内内容，不保留列宽、颜色或表格样式。
+`/表格` 或 `/table` 插入表格。表格作为独立区块保存，格内编辑和结构变更共用正文的撤销历史。表格支持 TSV 多格粘贴；超出当前范围时补足行列。单元格默认垂直居中，可在表格设置中改为顶部对齐。单独输入或粘贴 HTTP(S) 网址可直接打开；通过单元格右键或选区工具栏可另设显示文字，整格链接可显示为卡片。Markdown 导出保留水平列对齐和行内内容，不保留垂直对齐、列宽、颜色或表格样式。

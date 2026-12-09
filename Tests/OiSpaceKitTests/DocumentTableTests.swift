@@ -58,3 +58,54 @@ import OiSpaceKit
     #expect(!removed.contains(table))
     #expect(BlockEdit.move(in: original, source: 1, toGap: 0)?.blocks.first == table)
 }
+
+@Test func tableVerticalAlignmentDefaultsToCenterAndPersistsTop() throws {
+    var table = DocumentTable()
+    #expect(table.verticalAlignment == .center)
+    table.verticalAlignment = .top
+    let data = try JSONEncoder().encode(table)
+    #expect(try JSONDecoder().decode(DocumentTable.self, from: data) == table)
+
+    var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    legacy.removeValue(forKey: "verticalAlignment")
+    let oldData = try JSONSerialization.data(withJSONObject: legacy)
+    #expect(try JSONDecoder().decode(DocumentTable.self, from: oldData).verticalAlignment == .center)
+}
+
+@Test func tableLinksCanBeRenamedOrDisplayedAsCardsWithoutLosingTheDestination() throws {
+    let address = try #require(URL(string: "https://example.org/launch"))
+    let alternative = try #require(URL(string: "https://example.org/other"))
+    var cell = DocumentTable.Cell(address.absoluteString)
+    let raw = try #require(cell.wholeCellLink)
+    #expect(raw.url == address)
+    cell.format(.bold, at: raw.range)
+    let changed = cell.setLink(address, display: "发布清单", at: raw.range, asCard: true)
+    #expect(changed && cell.text == "发布清单" && cell.linkCard == true)
+    #expect(cell.wholeCellLink?.url == address && cell.runs.first?.bold == true)
+    #expect(try JSONDecoder().decode(DocumentTable.Cell.self, from: JSONEncoder().encode(cell)) == cell)
+
+    var mixed = DocumentTable.Cell("前📌链接 后续")
+    let span = (mixed.text as NSString).range(of: "链接")
+    let tail = (mixed.text as NSString).range(of: "后续")
+    mixed.format(.link(alternative), at: tail)
+    let inline = mixed.setLink(address, display: "上线手册", at: span, asCard: true)
+    #expect(inline && mixed.text == "前📌上线手册 后续" && mixed.linkCard != true)
+    #expect(mixed.webLinks.map(\.url) == [address, alternative])
+    #expect(mixed.webLinks[1].range == (mixed.text as NSString).range(of: "后续"))
+    mixed.removeLink(at: mixed.webLinks[0].range)
+    #expect(mixed.webLinks.map(\.url) == [alternative])
+}
+
+@Test func automaticTableLinksCanBeRemovedAndOnlyHTTPIsClickable() throws {
+    var cell = DocumentTable.Cell("https://example.org")
+    cell.removeLink(at: try #require(cell.wholeCellLink).range)
+    #expect(cell.text == "https://example.org" && cell.webLinks.isEmpty)
+    cell.replaceText("https://example.org/new")
+    #expect(cell.wholeCellLink != nil)
+    #expect(DocumentTable.Cell("file:///tmp/private").webLinks.isEmpty)
+    #expect(DocumentTable.Cell("前往 https://example.org 网站").webLinks.isEmpty)
+    #expect(DocumentTable.Cell("https://example.org\nhttps://second.example").webLinks.isEmpty)
+    let unsafe = try #require(URL(string: "javascript:alert(1)"))
+    let accepted = cell.setLink(unsafe, display: "脚本", at: NSRange(location: 0, length: 0), asCard: false)
+    #expect(!accepted)
+}

@@ -33,7 +33,6 @@ struct ContentView: View {
     @State private var showingSearch = false
     @State private var selectedTask: UUID?
     @State private var requestedTaskField: UUID?
-    @State private var markdownEditor: UUID?
     @State private var propertyMode: BoardPropertyMode?
     @State private var search = ""
     @State private var pagePickerRequest: UUID?
@@ -87,9 +86,6 @@ struct ContentView: View {
                     DocumentPage(node: node, attachment: store.attachmentURL, requestEmbed: { kind, original, insert in
                         embedCompletion = insert
                         embedRequest = EmbedRequest(kind: kind, original: original)
-                    }, editingMarkdown: markdownEditor == node.id,
-                                 closeMarkdown: { markdownEditor = nil }, saveMarkdown: { text in
-                        store.editNode(node.id, in: space.id) { $0.markdownSource = text; return true }
                     }, save: { value in
                         store.editNode(node.id, in: space.id) { $0.blocks = value; return true }
                     }, rename: { title in
@@ -172,7 +168,6 @@ struct ContentView: View {
             if snapshot("editor-collapsed") { sidebar = false }
             if snapshot("properties") { propertyMode = .create }
             if snapshot("detail") || snapshot("property-date") { selectedTask = node?.board?.columns.first?.cards.first?.id }
-            if snapshot("markdown-source") || snapshot("markdown-preview") { markdownEditor = node?.id }
         }
         .onChange(of: node?.id) { _, _ in resetPageOverlays() }
         .onChange(of: store.data.active) { old, _ in
@@ -282,23 +277,13 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 0)
                 if let space, let node {
-                    if node.kind == .document {
-                        if node.markdownSource != nil && markdownEditor != node.id {
-                            Button { markdownEditor = node.id } label: {
-                                Text("Markdown").foregroundStyle(Color.sub).padding(.horizontal, 8).frame(height: 24)
-                            }.buttonStyle(QuietButton())
-                        }
-                    }
                     ActionMenuButton(accessibilityTitle: "页面操作") {
                         menuIcon("ellipsis")
                     } items: { close in
                         ActionMenu(heading: "页面操作") {
                             if node.kind == .document {
-                                Button { close(); markdownEditor = node.id } label: {
-                                    ActionMenuRow(title: "编辑 Markdown", icon: "chevron.left.forwardslash.chevron.right")
-                                }.buttonStyle(QuietButton())
                                 Button {
-                                    close(); exportMarkdown(node.markdownSource ?? MarkdownDocument.source(node.blocks ?? [], attachment: store.attachmentURL), title: node.title)
+                                    close(); exportMarkdown(MarkdownDocument.source(node.blocks ?? [], attachment: store.attachmentURL), title: node.title)
                                 } label: { ActionMenuRow(title: "导出 Markdown", icon: "square.and.arrow.up") }.buttonStyle(QuietButton())
                             }
                             Button { close(); renameNode(space, node) } label: { ActionMenuRow(title: "重命名", icon: "pencil") }.buttonStyle(QuietButton())
@@ -319,7 +304,7 @@ struct ContentView: View {
     }
 
     private func resetPageOverlays() {
-        selectedTask = nil; requestedTaskField = nil; propertyMode = nil; markdownEditor = nil; editingNodeIcon = nil
+        selectedTask = nil; requestedTaskField = nil; propertyMode = nil; editingNodeIcon = nil
     }
 
     private func select(_ id: UUID?, in space: Library.Space, inNewTab: Bool = false) {

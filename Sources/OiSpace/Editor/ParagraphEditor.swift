@@ -44,7 +44,7 @@ struct ParagraphEditor: NSViewRepresentable {
         editor.isAutomaticTextReplacementEnabled = false
         editor.drawsBackground = false
         editor.setAccessibilityIdentifier("blockEditor")
-        editor.font = .systemFont(ofSize: 16)
+        editor.font = .systemFont(ofSize: DocumentTypography.body)
         editor.textContainer?.lineFragmentPadding = 4
         editor.textColor = NSColor(Color.ink)
         editor.insertionPointColor = NSColor(Color.ink)
@@ -92,6 +92,39 @@ private final class BlockTypesetter: NSATSTypesetter {
 
     override var attributesForExtraLineFragment: [NSAttributedString.Key: Any] {
         finalBlockAttributes ?? super.attributesForExtraLineFragment
+    }
+}
+
+/// Spacing belongs to the seam between blocks, not separately to both sides of it.
+private enum DocumentTypography {
+    static let body: CGFloat = 16
+    static let readingWidth: CGFloat = 792
+    static let listIndent: CGFloat = 26
+    static let quoteIndent: CGFloat = 24
+    static let codeTop: CGFloat = 31
+    static let codeBottom: CGFloat = 14
+
+    static func space(before block: Block, after previous: Block?) -> CGFloat {
+        // The code surface extends beyond its text to make room for its controls.
+        if block.kind == .code { return codeTop + (previous?.kind == .code ? codeBottom + 12 : 12) }
+        guard let previous else { return 0 }
+        let gap: CGFloat
+        switch (previous.kind, block.kind) {
+        case (.divider, .heading): gap = 20
+        case (_, .divider): gap = 12
+        case (.divider, _): gap = 14
+        case (_, .heading): gap = (block.headingLevel ?? 2) <= 2 ? 24 : 18
+        case (.heading, _): gap = 10
+        case (.bullet, .bullet), (.numbered, .numbered), (.todo, .todo): gap = 6
+        case (_, .bullet), (_, .numbered), (_, .todo): gap = 12
+        case (.bullet, _), (.numbered, _), (.todo, _): gap = 12
+        case (.quote, .quote): gap = 8
+        case (.quote, _), (_, .quote), (.embed, _), (_, .embed): gap = 14
+        // The table has its own header and footer gutters.
+        case (.table, _), (_, .table): gap = 6
+        default: gap = 10
+        }
+        return gap + (previous.kind == .code ? codeBottom : 0)
     }
 }
 
@@ -183,7 +216,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         adjusting = true
         defer { adjusting = false }
         let viewport = contentSize
-        let readingWidth = min(816, viewport.width)
+        let readingWidth = min(DocumentTypography.readingWidth, viewport.width)
         let readingInset = floor((viewport.width - readingWidth) / 2)
         let width = editor.hasWideTable ? viewport.width : readingWidth
         let x = editor.hasWideTable ? 0 : readingInset
@@ -311,6 +344,9 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     private let codeTools = NSView(frame: .zero)
     private var codeToolIndex: Int?
     private var blockMenu: NSHostingView<AnyView>?
+    private var conversionMenu: NSHostingView<AnyView>?
+    private var conversionTarget: UUID?
+    private var conversionKeyIndex: Int?
     private var gutterEvents: Any?
     private var pressWindowPoint: NSPoint?
     private var codeMenusOpen = false
@@ -530,6 +566,9 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     private var hasEditorMenu: Bool { slashPanel != nil || formattingPanel != nil || blockMenu != nil }
+    private func isInsideBlockMenu(_ point: NSPoint) -> Bool {
+        blockMenu?.frame.contains(point) == true || conversionMenu?.frame.contains(point) == true
+    }
 
     func textCursorRegions() -> [NSRect] {
         // Hosted content owns its own cursor, never the underlying NSTextView's I-beam.
@@ -561,7 +600,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     func pointer(at point: NSPoint) -> NSCursor? {
         guard isInteractive, visibleRect.contains(point) else { return nil }
         if dragGhost != nil { return .closedHand }
-        if hasEditorMenu { return blockMenu?.frame.contains(point) == true ? .pointingHand : .arrow }
+        if hasEditorMenu { return isInsideBlockMenu(point) ? .pointingHand : .arrow }
         if tables.values.contains(where: { $0.session.resizingBoundary != nil }) { return .resizeLeftRight }
         if let handle = gutterHandle(at: point) { return handle.pointer }
         if !codeTools.isHidden, codeTools.frame.contains(point) { return .pointingHand }
@@ -654,6 +693,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         if event.type == .scrollWheel { for table in tables.values { table.session.editor?.closeSelectionFormatting() } }
         guard event.window === window else { return false }
         let point = convert(event.locationInWindow, from: nil)
+        // In particular, let a short conversion menu scroll without dismissing it or scrolling the document behind it.
+        if visibleRect.contains(point), isInsideBlockMenu(point) { return false }
         if event.type == .scrollWheel { closeBlockMenu() }
         let hitTable = tables.values.first { $0.view.frame.contains(point) && visibleRect.contains(point) }
         let insideEmbed = visibleRect.contains(point) && embeds.values.contains { $0.view.frame.contains(point) }
@@ -704,7 +745,6 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             return true
         }
         if hasEditorMenu {
-            if blockMenu?.frame.contains(point) == true { return false }
             if event.type == .mouseMoved, visibleRect.contains(point) {
                 NSCursor.arrow.set()
                 return true
@@ -746,7 +786,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         self.save = save
         delegate = self
         if last.savedBlocks != blocks && !hasMarkedText() {
-            closeLinkMenu()
+            closeLinkMenu(); closeBlockMenu()
             render(State(blocks: blocks, selected: selectedRange()))
             if wasInitialConnection { enclosingScrollView?.contentView.scroll(to: .zero) }
         }
@@ -756,6 +796,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     override func keyDown(with event: NSEvent) {
         guard isInteractive else { return }
         if blockMenu != nil {
+            if handleConversionKey(event.keyCode) { return }
             closeBlockMenu()
             if event.keyCode == 53 { return }
         }
@@ -810,12 +851,13 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        let typingShortcuts = !hasMarkedText() && !keyStartedMarked
         closeLinkMenu()
         keepingEditViewport {
             markedUpdateDepth += 1
             nativeEdit { super.insertText(string, replacementRange: replacementRange) }
             markedUpdateDepth -= 1
-            commitText()
+            commitText(typingShortcuts: typingShortcuts)
             reflowEmbedsIfNeeded()
         }
     }
@@ -932,15 +974,9 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
         if selector == #selector(deleteBackward(_:)), range.length == 0, position.offset == 0 {
             guard position.index > 0 else { return false }
-            let a = last.blocks[position.index - 1].kind, b = last.blocks[position.index].kind
-            if a.isAtomic || b.isAtomic { return true }
-            if a != b {
-                if b != .paragraph { setKind(.paragraph, at: position.index) }
-                return true
-            }
+            guard let merged = BlockEdit.mergeWithPrevious(in: last.blocks, at: range.location) else { return true }
             last.selected = range
-            replace(NSRange(location: range.location - 1, length: 1), with: "",
-                    selection: NSRange(location: range.location - 1, length: 0), name: "合并块")
+            apply(State(blocks: merged.blocks, selected: NSRange(location: merged.caret, length: 0), draftID: last.draftID), name: "合并块")
             return true
         }
         return false
@@ -976,25 +1012,34 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     override func paste(_ sender: Any?) {
-        if let table = selectedTable, let text = NSPasteboard.general.string(forType: .string) {
-            _ = table.paste(DocumentTable.spreadsheetCells(text) ?? [[text]])
-            return
-        }
-        let selection = selectedRange()
-        if !hasMarkedText(), !last.blocks.isEmpty,
-           let pasted = NSPasteboard.general.string(forType: .string) {
-            let from = BlockEdit.blockLocation(in: last.blocks, offset: selection.location)
-            let to = BlockEdit.blockLocation(in: last.blocks, offset: NSMaxRange(selection))
-            if from.index == to.index, last.blocks[from.index].kind == .code {
-                let normalized = pasted.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").replacingOccurrences(of: "\n", with: "\u{2028}")
-                last.selected = selection
-                replace(selection, with: normalized, selection: NSRange(location: selection.location + normalized.utf16.count, length: 0), name: "粘贴代码")
-                return
-            }
-        }
-        if !hasMarkedText(), let pasted = NSPasteboard.general.string(forType: .string), insertPastedLink(pasted) { return }
+        if let text = NSPasteboard.general.string(forType: .string), insertPastedText(text) { return }
         closeLinkMenu()
         keepingEditViewport { nativeEdit { super.paste(sender) } }
+    }
+
+    @discardableResult func insertPastedText(_ text: String) -> Bool {
+        if let table = selectedTable {
+            _ = table.paste(DocumentTable.spreadsheetCells(text) ?? [[text]])
+            return true
+        }
+        guard !hasMarkedText(), string == last.text, !last.blocks.isEmpty else { return false }
+        let selection = selectedRange()
+        let from = BlockEdit.blockLocation(in: last.blocks, offset: selection.location)
+        let to = BlockEdit.blockLocation(in: last.blocks, offset: NSMaxRange(selection))
+        if from.index == to.index, last.blocks[from.index].kind == .code {
+            let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").replacingOccurrences(of: "\n", with: "\u{2028}")
+            last.selected = selection
+            replace(selection, with: normalized, selection: NSRange(location: selection.location + normalized.utf16.count, length: 0), name: "粘贴代码")
+            return true
+        }
+        if insertPastedLink(text) { return true }
+        guard let incoming = MarkdownDocument.pastedBlocks(text) else { return false }
+        closeMenu(); closeLinkMenu(); closeFormatting(); closeBlockMenu()
+        last.selected = selection
+        let inserted = BlockEdit.insert(incoming, replacing: selection, in: last.blocks)
+        apply(State(blocks: inserted.blocks, selected: NSRange(location: inserted.caret, length: 0),
+                    draftID: last.draftID), name: "粘贴 Markdown")
+        return true
     }
 
     // Only intercept a single URL; let AppKit handle paragraphs and other pasteboard types normally.
@@ -1021,7 +1066,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         keepingEditViewport { nativeEdit { super.deleteForward(sender) } }
     }
 
-    private func commitText() {
+    private func commitText(typingShortcuts: Bool = false) {
         guard !rendering, markedUpdateDepth == 0, !hasMarkedText(), last.text != string else { return }
         let old = Array(last.text), new = Array(string)
         let prefix = zip(old, new).prefix { $0 == $1 }.count
@@ -1029,11 +1074,11 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let start = String(old.prefix(prefix)).utf16.count
         let length = String(old.dropFirst(prefix).dropLast(suffix)).utf16.count
         let incoming = String(new.dropFirst(prefix).dropLast(suffix))
-        replace(NSRange(location: start, length: length), with: incoming, selection: selectedRange(), name: "编辑文字")
+        replace(NSRange(location: start, length: length), with: incoming, selection: selectedRange(), name: "编辑文字", typingShortcuts: typingShortcuts)
         refreshMenu()
     }
 
-    private func replace(_ range: NSRange, with text: String, selection: NSRange, name: String) {
+    private func replace(_ range: NSRange, with text: String, selection: NSRange, name: String, typingShortcuts: Bool = false) {
         var blocks = BlockEdit.replace(last.blocks, range: range, with: text)
         if !text.isEmpty, !text.contains("\n"), !toggledFormats.isEmpty {
             let site = BlockEdit.blockLocation(in: blocks, offset: range.location)
@@ -1048,17 +1093,13 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                 caret.location += 1 // A paragraph separator follows the protected embed.
             }
         }
-        if name == "编辑文字", selection.length == 0, !blocks.isEmpty, [" ", "*", "_", "~", "`"].contains(text) {
-            let point = BlockEdit.blockLocation(in: blocks, offset: selection.location)
+        if typingShortcuts, selection.length == 0, !blocks.isEmpty, [" ", "　", "*", "_", "~", "`"].contains(text) {
+            let point = BlockEdit.blockLocation(in: blocks, offset: caret.location)
             let block = blocks[point.index]
-            if text == " ", point.offset == block.text.utf16.count,
-               (block.kind == .paragraph || block.kind == .bullet), let marker = MarkdownDocument.marker(block.text) {
-                blocks[point.index].kind = marker.kind
-                blocks[point.index].text = ""; blocks[point.index].styles = nil
-                blocks[point.index].headingLevel = marker.headingLevel
-                blocks[point.index].checked = marker.checked
-                caret.location -= point.offset
-            } else if block.kind != .code, block.kind != .divider,
+            if (text == " " || text == "　"), let shortcut = BlockEdit.applyTypingMarker(in: blocks, at: caret.location) {
+                blocks = shortcut.blocks
+                caret.location = shortcut.caret
+            } else if block.kind.hasEditableText, block.kind != .code,
                       let inline = MarkdownDocument.inlineShortcut(in: block.text, endingAt: point.offset) {
                 let lower = caret.location - point.offset + inline.range.location
                 blocks = BlockEdit.replace(blocks, range: NSRange(location: lower, length: inline.range.length), with: inline.content)
@@ -1117,11 +1158,14 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         paintStyles(); needsDisplay = true
     }
 
-    private func typeface(for kind: Block.Kind) -> NSFont {
+    private func typeface(for kind: Block.Kind, headingLevel: Int? = nil) -> NSFont {
         switch kind {
-        case .heading: .systemFont(ofSize: 21, weight: .semibold)
-        case .code: NSFont(name: "Menlo-Regular", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
-        default: .systemFont(ofSize: 16)
+        case .heading:
+            let level = min(6, max(1, headingLevel ?? 2))
+            return .systemFont(ofSize: [29, 24, 21, 18, 17, 16][level - 1], weight: .semibold)
+        case .code: return NSFont(name: "Menlo-Regular", size: 14) ?? .monospacedSystemFont(ofSize: 14, weight: .regular)
+        case .divider: return .systemFont(ofSize: 10)
+        default: return .systemFont(ofSize: DocumentTypography.body)
         }
     }
 
@@ -1137,43 +1181,31 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             let count = block.text.utf16.count
             let whole = NSRange(location: start, length: count + (index + 1 < last.blocks.count ? 1 : 0))
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = block.kind == .code ? 3 : 3.5
+            paragraph.lineSpacing = block.kind == .code ? 4 : block.kind == .heading ? 3 : 5.5
+            let previous = index > 0 ? last.blocks[index - 1] : nil
+            paragraph.paragraphSpacingBefore = DocumentTypography.space(before: block, after: previous)
             switch block.kind {
-            case .heading:
-                paragraph.paragraphSpacing = 5
-                paragraph.paragraphSpacingBefore = index > 0 ? 7 : 0
-            case .bullet, .numbered, .todo:
-                paragraph.paragraphSpacing = 3
-                paragraph.firstLineHeadIndent = 24; paragraph.headIndent = 24
+            case .bullet, .todo:
+                paragraph.firstLineHeadIndent = DocumentTypography.listIndent; paragraph.headIndent = DocumentTypography.listIndent
+            case .numbered:
+                // Leave room for the number, including a multi-digit marker.
+                paragraph.firstLineHeadIndent = 38; paragraph.headIndent = 38
             case .quote:
-                paragraph.paragraphSpacing = 10
-                paragraph.paragraphSpacingBefore = 4
-                paragraph.firstLineHeadIndent = 18; paragraph.headIndent = 18
+                paragraph.firstLineHeadIndent = DocumentTypography.quoteIndent; paragraph.headIndent = DocumentTypography.quoteIndent
             case .code:
-                // The real first/last line positions define a single padded background below.
-                paragraph.paragraphSpacing = 28
-                paragraph.paragraphSpacingBefore = 38
                 paragraph.firstLineHeadIndent = 20; paragraph.headIndent = 20; paragraph.tailIndent = -20
                 if block.codeWrap == false { paragraph.lineBreakMode = .byClipping }
             case .embed, .table:
                 let kind = block.embed?.kind ?? .bookmark
                 let height = block.table.map { tableRows($0, session: tables[block.id]?.session).height } ?? embedHeight(block, kind: kind)
+                paragraph.lineSpacing = 0
                 paragraph.minimumLineHeight = height
                 paragraph.maximumLineHeight = height
-                paragraph.paragraphSpacingBefore = block.kind == .table ? 4 : 8
-                paragraph.paragraphSpacing = block.kind == .table ? 8 : 12
-            case .divider:
-                paragraph.paragraphSpacing = 8
-            case .paragraph:
-                paragraph.paragraphSpacing = 5
+            default: break
             }
-            let face: NSFont
-            if block.kind == .heading, let level = block.headingLevel {
-                face = .systemFont(ofSize: [28.0, 23.0, 20.0, 18.0, 16.0, 15.0][min(6, max(1, level)) - 1], weight: .semibold)
-            } else { face = typeface(for: block.kind) }
+            let face = typeface(for: block.kind, headingLevel: block.headingLevel)
             var attributes: [NSAttributedString.Key: Any] = [.font: face, .paragraphStyle: paragraph,
                 .foregroundColor: NSColor(block.kind == .todo && block.checked ? Color.sub : Color.ink)]
-            if block.kind != .code { attributes[.kern] = -0.10 }
             if block.kind.isAtomic { attributes[.foregroundColor] = NSColor.clear }
             if block.kind == .todo && block.checked { attributes[.strikethroughStyle] = 1 }
             if whole.length > 0, NSMaxRange(whole) <= storage.length {
@@ -1197,6 +1229,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                         storage.enumerateAttribute(.font, in: range) { font, range, _ in existing.append((range, (font as? NSFont) ?? face)) }
                         for (range, current) in existing {
                             storage.addAttribute(.font, value: NSFontManager.shared.convert(current, toHaveTrait: style.format == .bold ? .boldFontMask : .italicFontMask), range: range)
+                        }
+                    case .link:
+                        if let url = MarkdownDocument.linkedURL(style.url) {
+                            storage.addAttributes([.link: url, .foregroundColor: NSColor(Color.actionBlue), .underlineStyle: 1], range: range)
                         }
                     case .underline: storage.addAttribute(.underlineStyle, value: 1, range: range)
                     case .strike: storage.addAttribute(.strikethroughStyle, value: 1, range: range)
@@ -1270,8 +1306,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         for style in block.styles ?? [] {
             let hi = style.start + style.length
             if style.format != format || hi <= start || style.start >= end { styles.append(style); continue }
-            if style.start < start { styles.append(.init(start: style.start, length: start - style.start, format: format, rgb: style.rgb)) }
-            if hi > end { styles.append(.init(start: end, length: hi - end, format: format, rgb: style.rgb)) }
+            if style.start < start { styles.append(.init(start: style.start, length: start - style.start, format: format, rgb: style.rgb, url: style.url)) }
+            if hi > end { styles.append(.init(start: end, length: hi - end, format: format, rgb: style.rgb, url: style.url)) }
         }
         if enable { styles.append(.init(start: start, length: end - start, format: format, rgb: rgb)) }
         block.styles = styles
@@ -1494,9 +1530,19 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         apply(next, name: "插入\(entry.label)")
         _ = window?.makeFirstResponder(self)
     }
-    private func setKind(_ kind: Block.Kind, at index: Int) {
-        var next = last; next.blocks[index].kind = kind; next.blocks[index].checked = false
-        apply(next, name: "转换块")
+    private func setKind(_ kind: Block.Kind, at index: Int, level: Int? = nil, moveCaret: Bool = false) {
+        guard let changed = BlockEdit.convert(last.blocks[index], to: kind, headingLevel: level) else { return }
+        var next = last
+        next.blocks[index] = changed
+        if moveCaret {
+            let offset = start(of: index)
+            let selection = selectedRange()
+            let end = offset + changed.text.utf16.count
+            if selection.location < offset || NSMaxRange(selection) > end {
+                next.selected = NSRange(location: min(end, max(offset, selection.location)), length: 0)
+            }
+        }
+        if changed != last.blocks[index] || next.selected != last.selected { apply(next, name: "转换区块") }
     }
 
     private func showMenu() {
@@ -1585,7 +1631,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     private func blockLines(_ index: Int, start: Int) -> (first: TextLine, last: TextLine)? {
         let block = last.blocks[index]
-        let face = typeface(for: block.kind)
+        let face = typeface(for: block.kind, headingLevel: block.headingLevel)
         guard let first = textLine(at: start, fallback: face) else { return nil }
         let count = block.text.utf16.count
         // A final in-block newline is an editable line, not inter-block spacing.
@@ -1651,9 +1697,9 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         for (i, block) in last.blocks.enumerated() {
             defer { offset += block.text.utf16.count + 1 }
             guard block.kind == .code, let lines = blockLines(i, start: offset) else { continue }
-            let top = max(3, lines.first.rect.minY - 31)
+            let top = max(3, lines.first.rect.minY - DocumentTypography.codeTop)
             let surface = NSRect(x: origin.x + 4, y: top, width: max(0, bounds.width - origin.x * 2 - 8),
-                                 height: lines.last.rect.maxY + 14 - top)
+                                 height: lines.last.rect.maxY + DocumentTypography.codeBottom - top)
             guard surface.intersects(rect) else { continue }
             NSColor(Color.codePaper).setFill()
             NSBezierPath(roundedRect: surface, xRadius: Corners.card, yRadius: Corners.card).fill()
@@ -1680,7 +1726,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             switch block.kind {
             case .bullet:
                 NSColor(Color.ink).setFill()
-                NSBezierPath(ovalIn: NSRect(x: guideX + 9, y: centerY - 2, width: 4, height: 4)).fill()
+                NSBezierPath(ovalIn: NSRect(x: guideX + 9, y: centerY - 2.5, width: 5, height: 5)).fill() // grid: ok typographic bullet
             case .numbered:
                 let face = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .regular)
                 ("\(list)." as NSString).draw(at: NSPoint(x: guideX + 4, y: lines.first.baseline - face.ascender),
@@ -1698,10 +1744,10 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                 NSColor(Color.rule).setFill()
                 NSBezierPath(rect: NSRect(x: guideX + 4, y: centerY.rounded(), width: max(1, bounds.width - guideX * 2 - 8), height: 1)).fill()
             case .quote:
-                NSColor(Color.quoteRule).setFill()
-                let top = lines.first.baseline - lines.first.ascent
-                let bottom = lines.last.baseline + lines.last.descent
-                NSBezierPath(roundedRect: NSRect(x: guideX + 4, y: top, width: 2, height: max(1, bottom - top)), xRadius: 1, yRadius: 1).fill()
+                NSColor(Color.ink.opacity(0.78)).setFill()
+                let top = (lines.first.baseline - lines.first.ascent - 1).rounded()
+                let bottom = (lines.last.baseline + lines.last.descent + 1).rounded()
+                NSBezierPath(roundedRect: NSRect(x: guideX + 4, y: top, width: 3, height: max(1, bottom - top)), xRadius: 1, yRadius: 1).fill() // grid: ok typographic quote rule
             default: break
             }
         }
@@ -1763,7 +1809,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
 
     private func gutterCenter(for index: Int, line: TextLine) -> CGFloat {
         switch last.blocks[index].kind {
-        case .code: max(3, line.rect.minY - 31) + 14
+        case .code: max(3, line.rect.minY - DocumentTypography.codeTop) + 14
         case .embed, .table: line.fragment.minY + 15
         default: line.center
         }
@@ -1782,7 +1828,7 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
             handle.frame = NSRect(x: left, y: y, width: 20, height: 22) // grid: ok alignment to text midpoint
             handle.isHidden = false
         }
-        if last.blocks[index].kind == .code { showCodeTools(at: index, top: max(3, lines.first.rect.minY - 31)) }
+        if last.blocks[index].kind == .code { showCodeTools(at: index, top: max(3, lines.first.rect.minY - DocumentTypography.codeTop)) }
         else { codeTools.isHidden = true }
     }
 
@@ -1868,8 +1914,8 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         }
         guard let lines = blockLines(index, start: start) else { return nil }
         let code = block.kind == .code
-        let top = code ? max(3, lines.first.rect.minY - 31) : lines.first.rect.minY
-        let bottom = lines.last.rect.maxY + (code ? 14 : 0)
+        let top = code ? max(3, lines.first.rect.minY - DocumentTypography.codeTop) : lines.first.rect.minY
+        let bottom = lines.last.rect.maxY + (code ? DocumentTypography.codeBottom : 0)
         let x = textContainerOrigin.x + 4
         return NSRect(x: x, y: top, width: max(1, bounds.width - 2 * x), height: bottom - top)
     }
@@ -1954,16 +2000,22 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
         let available = last.blocks.count
         let kind = last.blocks[index].kind
         let code = kind == .code
-        let convertsToText = kind != .paragraph && kind != .divider && !kind.isAtomic
+        let canConvert = kind.hasEditableText
         let wraps = last.blocks[index].codeWrap != false
         let asset = last.blocks[index].embed
         let external = asset?.source ?? asset?.file.flatMap(attachmentURL)
-        let height: CGFloat = 205 + (code ? 32 : 0) + (convertsToText ? 32 : 0) + (external == nil ? 0 : 32)
+        let height: CGFloat = 205 + (code ? 32 : 0) + (canConvert ? 32 : 0) + (external == nil ? 0 : 32)
         let source = anchor ?? moveHandle
         guard point != nil || !source.isHidden else { return }
         let frame = point.map { NSRect(origin: $0, size: .zero) } ?? convert(source.bounds, from: source)
         presentBlockMenu(at: frame, width: 200, height: height) {
             ActionMenu(heading: "区块操作", width: 200) {
+                if canConvert {
+                    Button { [weak self] in self?.showBlockConversions() } label: {
+                        ActionMenuRow(title: "转换成", icon: "arrow.left.arrow.right", indicator: "chevron.right")
+                    }.buttonStyle(QuietButton())
+                        .onHover { [weak self] entered in if entered { self?.showBlockConversions() } }
+                }
                 Button { [weak self] in self?.closeBlockMenu(); self?.moveBlock(index, to: index - 1) } label: {
                     ActionMenuRow(title: "上移", icon: "arrow.up")
                 }.buttonStyle(QuietButton()).disabled(index == 0)
@@ -1990,11 +2042,6 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                         ActionMenuRow(title: "自动换行", icon: "arrow.turn.down.left", indicator: wraps ? "checkmark" : nil)
                     }.buttonStyle(QuietButton())
                 }
-                if convertsToText {
-                    Button { [weak self] in self?.closeBlockMenu(); self?.setKind(.paragraph, at: index) } label: {
-                        ActionMenuRow(title: "转换为文本", icon: "text.alignleft")
-                    }.buttonStyle(QuietButton())
-                }
                 ActionMenuDivider()
                 Button { [weak self] in self?.closeBlockMenu(); self?.duplicateBlock(index) } label: {
                     ActionMenuRow(title: "复制区块副本", icon: "plus.square.on.square")
@@ -2004,6 +2051,82 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
                 }.buttonStyle(QuietButton())
             }
         }
+        if canConvert, blockMenu != nil { conversionTarget = last.blocks[index].id }
+    }
+
+    private func showBlockConversions(keyboardIndex: Int? = nil) {
+        guard let root = blockMenu, let target = conversionTarget,
+              let block = last.blocks.first(where: { $0.id == target }), !hasMarkedText(),
+              conversionMenu == nil || keyboardIndex != nil else { return }
+        let viewport = visibleRect
+        let entries = BlockMenuEntry.convertible
+        let rows = min(entries.count, max(1, Int((viewport.height - 44) / 32)))
+        let width: CGFloat = 200
+        let height = CGFloat(rows * 32 + 36)
+        let right = root.frame.maxX + 2
+        let left = root.frame.minX - width - 2
+        let x = right + width <= viewport.maxX - 4 ? right : max(viewport.minX + 4, left)
+        let y = max(viewport.minY + 4, min(root.frame.minY + 28, viewport.maxY - height - 4))
+        let frame = NSRect(x: x, y: y, width: width, height: height)
+        let current = conversionIndex(for: block)
+        let face = blockMenuFace {
+            ActionMenu(heading: "转换成", width: width) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(entries.indices, id: \.self) { i in
+                                let entry = entries[i]
+                                Button { [weak self] in self?.convertBlock(to: entry) } label: {
+                                    ActionMenuRow(title: entry.label, icon: entry.icon, trailing: entry.shortcut,
+                                                  indicator: current == i ? "checkmark" : nil, selected: keyboardIndex == i,
+                                                  iconText: entry.headingIcon)
+                                }.buttonStyle(QuietButton()).accessibilityAddTraits(current == i ? .isSelected : []).id(i)
+                            }
+                        }.background(HideNativeScrollTrack())
+                    }.scrollIndicators(.hidden).frame(height: CGFloat(rows * 32))
+                        .onAppear { if let index = keyboardIndex ?? current, index >= rows { proxy.scrollTo(index) } }
+                        .onChange(of: keyboardIndex) { _, index in if let index { proxy.scrollTo(index) } }
+                }
+            }
+        }
+        conversionKeyIndex = keyboardIndex
+        if let menu = conversionMenu { menu.rootView = face; menu.frame = frame }
+        else { conversionMenu = hostBlockMenu(face, at: frame) }
+    }
+
+    private func conversionIndex(for block: Block) -> Int? {
+        BlockMenuEntry.convertible.firstIndex {
+            $0.kind == block.kind && (block.kind != .heading || $0.level == (block.headingLevel ?? 2))
+        }
+    }
+
+    private func handleConversionKey(_ code: UInt16) -> Bool {
+        guard let target = conversionTarget, let block = last.blocks.first(where: { $0.id == target }) else { return false }
+        let current = conversionKeyIndex ?? conversionIndex(for: block) ?? 0
+        switch code {
+        case 124:
+            showBlockConversions(keyboardIndex: current)
+        case 125, 126:
+            let count = BlockMenuEntry.convertible.count
+            showBlockConversions(keyboardIndex: conversionMenu == nil ? current : (current + (code == 125 ? 1 : count - 1)) % count)
+        case 36 where conversionMenu != nil, 76 where conversionMenu != nil:
+            convertBlock(to: BlockMenuEntry.convertible[current])
+        case 53 where conversionMenu != nil, 123 where conversionMenu != nil:
+            closeBlockConversions()
+        default: return false
+        }
+        return true
+    }
+
+    private func convertBlock(to entry: BlockMenuEntry) {
+        guard let target = conversionTarget, let index = last.blocks.firstIndex(where: { $0.id == target }), !hasMarkedText() else { return }
+        closeBlockMenu()
+        focusBody()
+        setKind(entry.kind, at: index, level: entry.level, moveCaret: true)
+    }
+
+    private func closeBlockConversions() {
+        conversionMenu?.removeFromSuperview(); conversionMenu = nil; conversionKeyIndex = nil
     }
 
     private func deleteBlock(at index: Int) {
@@ -2070,29 +2193,40 @@ private final class EditorScroll: NSScrollView, NSTextFieldDelegate {
     }
 
     private func presentBlockMenu<Menu: View>(at frame: NSRect, width: CGFloat, height: CGFloat, @ViewBuilder content: () -> Menu) {
-        guard let window else { return }
-        closeMenu(); closeFormatting(); closeBlockMenu()
-        let face = content().clipShape(RoundedRectangle(cornerRadius: Corners.popover))
-            .overlay(RoundedRectangle(cornerRadius: Corners.popover).strokeBorder(Color.menuBorder).allowsHitTesting(false))
-        let menu = NSHostingView(rootView: AnyView(face.focusEffectDisabled()))
+        closeBlockMenu(); closeFormatting(); closeMenu(); closeLinkMenu()
+        guard window != nil else { return }
         let viewport = visibleRect
         let x = max(viewport.minX + 4, min(frame.minX, viewport.maxX - width - 4))
         let below = frame.maxY + 4
         let above = frame.minY - height - 4
         let y = below + height <= viewport.maxY - 4 ? below
             : above >= viewport.minY + 4 ? above : max(viewport.minY + 4, viewport.maxY - height - 4)
-        menu.frame = NSRect(x: x, y: y, width: width, height: height)
-        menu.appearance = window.effectiveAppearance
+        blockMenu = hostBlockMenu(blockMenuFace(content: content), at: NSRect(x: x, y: y, width: width, height: height))
+        codeMenusOpen = true
+    }
+
+    private func blockMenuFace<Menu: View>(@ViewBuilder content: () -> Menu) -> AnyView {
+        AnyView(content().fixedSize()
+            .clipShape(RoundedRectangle(cornerRadius: Corners.popover))
+            .overlay(RoundedRectangle(cornerRadius: Corners.popover).strokeBorder(Color.menuBorder).allowsHitTesting(false))
+            .focusEffectDisabled())
+    }
+
+    private func hostBlockMenu(_ face: AnyView, at frame: NSRect) -> NSHostingView<AnyView> {
+        let menu = NSHostingView(rootView: face)
+        menu.frame = frame
+        menu.appearance = effectiveAppearance
         menu.wantsLayer = true
         menu.layer?.shadowColor = NSColor.black.cgColor
         menu.layer?.shadowOpacity = 0.14
         menu.layer?.shadowRadius = 7
         menu.layer?.shadowOffset = NSSize(width: 0, height: -4)
         addSubview(menu, positioned: .above, relativeTo: nil)
-        blockMenu = menu; codeMenusOpen = true
+        return menu
     }
 
     private func closeBlockMenu() {
+        closeBlockConversions(); conversionTarget = nil
         blockMenu?.removeFromSuperview(); blockMenu = nil
         codeMenusOpen = false
     }
@@ -2224,6 +2358,8 @@ private struct BlockMenuEntry: Equatable {
     static let all = [Self(kind: .paragraph)] + (1...6).map { Self(kind: .heading, level: $0) }
         + Block.Kind.allCases.filter { $0 != .heading && $0 != .paragraph && $0 != .embed }.map { Self(kind: $0) }
         + [DocumentEmbed.Kind.image, .video, .bookmark].map { Self(kind: .embed, embedKind: $0) }
+    static let convertible = all.filter { $0.kind.hasEditableText }
+    var headingIcon: String? { level.map { "H" + ["₁", "₂", "₃", "₄", "₅", "₆"][$0 - 1] } }
     var label: String { embedKind?.label ?? level.map { "标题 \($0)" } ?? kind.label }
     var icon: String { embedKind?.icon ?? kind.icon }
     var shortcut: String {
@@ -2263,7 +2399,7 @@ private struct SlashMenu: View {
                                 Button { choose(entry) } label: {
                                     ActionMenuRow(title: entry.label, icon: entry.icon, trailing: entry.shortcut,
                                                   indicator: index == current ? "return" : nil, selected: index == current,
-                                                  iconText: entry.level.map { "H" + ["₁", "₂", "₃", "₄", "₅", "₆"][$0 - 1] })
+                                                  iconText: entry.headingIcon)
                                 }.buttonStyle(QuietButton()).id(index)
                             }
                         }.background(HideNativeScrollTrack())

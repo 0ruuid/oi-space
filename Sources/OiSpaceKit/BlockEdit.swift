@@ -26,7 +26,7 @@ public enum BlockEdit {
         if parts.count == 1, !input.isEmpty, start.offset > 0 {
             let shared = (blocks[start.index].styles ?? []).filter {
                 $0.start < start.offset && $0.start + $0.length >= start.offset
-            }.map { Block.InlineStyle(start: start.offset, length: input.utf16.count, format: $0.format, rgb: $0.rgb) }
+            }.map { Block.InlineStyle(start: start.offset, length: input.utf16.count, format: $0.format, rgb: $0.rgb, url: $0.url) }
             result[0].styles = (result[0].styles ?? []) + shared
         }
         result[last].styles = (result[last].styles ?? []) + trailing
@@ -34,6 +34,91 @@ public enum BlockEdit {
         var updated = blocks
         updated.replaceSubrange(start.index...end.index, with: result)
         return updated
+    }
+
+    /// Join at the separator without letting a hosted block or divider consume the paragraph.
+    public static func mergeWithPrevious(in blocks: [Block], at caret: Int) -> (blocks: [Block], caret: Int)? {
+        let position = blockLocation(in: blocks, offset: caret)
+        guard position.index > 0, position.offset == 0,
+              blocks[position.index - 1].kind.hasEditableText, blocks[position.index].kind.hasEditableText else { return nil }
+        let seam = caret - 1
+        return (replace(blocks, range: NSRange(location: seam, length: 1), with: ""), seam)
+    }
+
+    /// Convert only text-bearing types, retaining the block ID, text, and inline styles.
+    public static func convert(_ block: Block, to kind: Block.Kind, headingLevel: Int? = nil) -> Block? {
+        guard block.kind.hasEditableText, kind.hasEditableText else { return nil }
+        var converted = block
+        converted.kind = kind
+        converted.headingLevel = kind == .heading ? min(6, max(1, headingLevel ?? 2)) : nil
+        if kind != .todo { converted.checked = false }
+        if kind != .code { converted.codeLanguage = nil; converted.codeWrap = nil }
+        return converted
+    }
+
+    /// Consume a block-start marker up to the caret, not the text that follows it.
+    public static func applyTypingMarker(in blocks: [Block], at caret: Int) -> (blocks: [Block], caret: Int)? {
+        guard !blocks.isEmpty else { return nil }
+        let point = blockLocation(in: blocks, offset: caret)
+        let block = blocks[point.index]
+        guard point.offset > 0, block.kind == .paragraph || block.kind == .bullet else { return nil }
+        var prefix = (block.text as NSString).substring(to: point.offset)
+        if prefix.last == "　" { prefix.removeLast(); prefix += " " }
+        guard let marker = MarkdownDocument.marker(prefix),
+              var converted = convert(block, to: marker.kind, headingLevel: marker.headingLevel) else { return nil }
+        let start = caret - point.offset
+        var next = replace(blocks, range: NSRange(location: start, length: point.offset), with: "")
+        converted.text = next[point.index].text
+        converted.styles = next[point.index].styles
+        converted.checked = marker.checked
+        next[point.index] = converted
+        return (next, start)
+    }
+
+    /// Insert structured content as a single edit, preserving the text on either side of the selection.
+    public static func insert(_ incoming: [Block], replacing range: NSRange, in blocks: [Block]) -> (blocks: [Block], caret: Int) {
+        guard !blocks.isEmpty else { return insert(incoming, replacing: NSRange(location: 0, length: 0), in: [Block()]) }
+        guard let first = incoming.first else { return (blocks, range.location) }
+        let start = blockLocation(in: blocks, offset: range.location)
+        let end = blockLocation(in: blocks, offset: NSMaxRange(range))
+        let leading = blocks[start.index], trailing = blocks[end.index]
+        func editable(_ kind: Block.Kind) -> Bool { !kind.isAtomic && kind != .divider }
+        if incoming.count == 1, first.kind == .paragraph, start.index == end.index, editable(leading.kind) {
+            let prefix = (leading.text as NSString).substring(to: start.offset)
+            let suffix = (leading.text as NSString).substring(from: end.offset)
+            var next = blocks
+            next[start.index].text = prefix + first.text + suffix
+            let insertionEnd = start.offset + first.text.utf16.count
+            let pastedStyles = (first.styles ?? []).map { style in
+                var style = style; style.start += start.offset; return style
+            }
+            next[start.index].styles = sliceStyles(leading, from: 0, to: start.offset, shiftedTo: 0) + pastedStyles
+                + sliceStyles(leading, from: end.offset, to: leading.text.utf16.count, shiftedTo: insertionEnd)
+            return (next, range.location + first.text.utf16.count)
+        }
+        var next = Array(blocks.prefix(start.index))
+        if editable(leading.kind), start.offset > 0 {
+            var left = leading
+            left.text = (leading.text as NSString).substring(to: start.offset)
+            left.styles = sliceStyles(leading, from: 0, to: start.offset, shiftedTo: 0)
+            next.append(left)
+        } else if !editable(leading.kind), start.offset > 0 { next.append(leading) }
+        next.append(contentsOf: incoming)
+        let nextIndex = next.count
+        var caret = next.reduce(0) { $0 + $1.text.utf16.count + 1 } - 1
+        if editable(trailing.kind), end.offset < trailing.text.utf16.count {
+            var right = trailing
+            if start.index == end.index, start.offset > 0 { right.id = UUID() }
+            right.text = (trailing.text as NSString).substring(from: end.offset)
+            right.styles = sliceStyles(trailing, from: end.offset, to: trailing.text.utf16.count, shiftedTo: 0)
+            next.append(right)
+        } else if !editable(trailing.kind), end.offset == 0 { next.append(trailing) }
+        next.append(contentsOf: blocks.dropFirst(end.index + 1))
+        if let last = incoming.last, !editable(last.kind) || last.kind == .code {
+            if !next.indices.contains(nextIndex) || next[nextIndex].kind != .paragraph { next.insert(Block(), at: nextIndex) }
+            caret += 1
+        }
+        return (next, caret)
     }
 
     private static func replaceAcrossAtomicBlocks(_ blocks: [Block], from start: (index: Int, offset: Int),
@@ -67,7 +152,7 @@ public enum BlockEdit {
         (block.styles ?? []).compactMap { style in
             let a = max(style.start, from), b = min(style.start + style.length, to)
             guard b > a else { return nil }
-            return .init(start: a - from + shiftedTo, length: b - a, format: style.format, rgb: style.rgb)
+            return .init(start: a - from + shiftedTo, length: b - a, format: style.format, rgb: style.rgb, url: style.url)
         }
     }
 
@@ -98,7 +183,7 @@ public enum BlockEdit {
                 let end = next[index].text.utf16.count
                 next[index].styles = styles.compactMap { style in
                     guard style.start < end else { return nil }
-                    return .init(start: style.start, length: min(style.length, end - style.start), format: style.format, rgb: style.rgb)
+                    return .init(start: style.start, length: min(style.length, end - style.start), format: style.format, rgb: style.rgb, url: style.url)
                 }
             }
         }

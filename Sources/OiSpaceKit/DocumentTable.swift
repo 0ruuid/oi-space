@@ -3,6 +3,7 @@ import Foundation
 public struct DocumentTable: Codable, Equatable, Sendable {
     public enum Style: String, Codable, CaseIterable, Sendable { case simple, grid, striped }
     public enum Alignment: String, Codable, CaseIterable, Sendable { case leading, center, trailing }
+    public enum VerticalAlignment: String, Codable, CaseIterable, Sendable { case center, top }
     public struct Column: Codable, Equatable, Identifiable, Sendable {
         public var id = UUID()
         public var width: Double = 0 // Zero fits the default reading width.
@@ -13,6 +14,8 @@ public struct DocumentTable: Codable, Equatable, Sendable {
         public var runs: [Run] = []
         public var alignment: Alignment?
         public var color: UInt32?
+        public var linkCard: Bool?
+        public var suppressAutomaticLink: Bool?
         public struct Run: Codable, Equatable, Sendable {
             public var start: Int
             public var length: Int
@@ -46,6 +49,7 @@ public struct DocumentTable: Codable, Equatable, Sendable {
     public var columns: [Column]
     public var rows: [Row]
     public var style: Style = .simple
+    public var verticalAlignment: VerticalAlignment = .center
     public var headerRow = true
     public var headerColumn = false
     public var wide = false
@@ -61,6 +65,7 @@ public struct DocumentTable: Codable, Equatable, Sendable {
         columns = try values.decode([Column].self, forKey: .columns)
         rows = try values.decode([Row].self, forKey: .rows)
         style = try values.decode(Style.self, forKey: .style)
+        verticalAlignment = try values.decodeIfPresent(VerticalAlignment.self, forKey: .verticalAlignment) ?? .center
         headerRow = try values.decode(Bool.self, forKey: .headerRow)
         headerColumn = try values.decode(Bool.self, forKey: .headerColumn)
         wide = try values.decode(Bool.self, forKey: .wide)
@@ -116,6 +121,8 @@ public struct DocumentTable: Codable, Equatable, Sendable {
             for (x, text) in row.enumerated() {
                 rows[start.row + y].cells[start.column + x].text = text
                 rows[start.row + y].cells[start.column + x].runs = []
+                rows[start.row + y].cells[start.column + x].linkCard = nil
+                rows[start.row + y].cells[start.column + x].suppressAutomaticLink = nil
             }
         }
         return true
@@ -158,7 +165,70 @@ extension DocumentTable.Cell {
         case bold, italic, underline, strike, code, link(URL?), textColor(UInt32?), highlight(UInt32?), fontSize(Int?), clear
     }
 
+    public struct WebLink: Equatable, Sendable {
+        public let url: URL
+        public let range: NSRange
+    }
+
+    public static func explicitURL(_ text: String) -> URL? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let scheme = URLComponents(string: value)?.scheme?.lowercased(), ["https", "http"].contains(scheme) else { return nil }
+        return DocumentEmbed.webURL(value)
+    }
+
+    public var webLinks: [WebLink] {
+        var links: [WebLink] = []
+        for run in boundedRuns.sorted(by: { $0.start < $1.start }) {
+            guard let source = run.link, let url = Self.explicitURL(source.absoluteString) else { continue }
+            if let last = links.last, last.url == url, NSMaxRange(last.range) == run.start {
+                links[links.count - 1] = WebLink(url: url, range: NSUnionRange(last.range, NSRange(location: run.start, length: run.length)))
+            } else {
+                links.append(WebLink(url: url, range: NSRange(location: run.start, length: run.length)))
+            }
+        }
+        if links.isEmpty, suppressAutomaticLink != true, let url = Self.explicitURL(text) {
+            links.append(WebLink(url: url, range: NSRange(location: 0, length: text.utf16.count)))
+        }
+        return links
+    }
+
+    public var wholeCellLink: WebLink? {
+        let links = webLinks
+        guard links.count == 1, links[0].range == NSRange(location: 0, length: text.utf16.count) else { return nil }
+        return links[0]
+    }
+
+    @discardableResult public mutating func setLink(_ url: URL, display: String, at range: NSRange, asCard: Bool) -> Bool {
+        guard let safe = Self.explicitURL(url.absoluteString), let target = Range(range, in: text) else { return false }
+        let wholeCell = range == NSRange(location: 0, length: text.utf16.count)
+        let label = display.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replacement = label.isEmpty ? (asCard && wholeCell ? safe.host ?? safe.absoluteString : safe.absoluteString) : label
+        // Carry the first character’s formatting onto a renamed link.
+        let traits = boundedRuns.first { $0.start <= range.location && range.location < $0.start + $0.length }
+        if replacement != text[target] {
+            replaceText(text.replacingCharacters(in: target, with: replacement))
+            let newRange = NSRange(location: range.location, length: replacement.utf16.count)
+            if var traits {
+                format(.clear, at: newRange)
+                traits.start = newRange.location; traits.length = newRange.length
+                traits.link = nil
+                runs.append(traits); runs.sort { $0.start < $1.start }
+            }
+        }
+        format(.link(safe), at: NSRange(location: range.location, length: replacement.utf16.count))
+        suppressAutomaticLink = nil
+        linkCard = wholeCell && asCard ? true : nil
+        return true
+    }
+
+    public mutating func removeLink(at range: NSRange) {
+        format(.link(nil), at: range)
+        suppressAutomaticLink = Self.explicitURL(text) != nil ? true : nil
+        if wholeCellLink == nil { linkCard = nil }
+    }
+
     public mutating func replaceText(_ new: String) {
+        if text != new { suppressAutomaticLink = nil }
         if runs.isEmpty { text = new; return }
         let old = Array(text), incoming = Array(new)
         let prefix = zip(old, incoming).prefix { $0 == $1 }.count

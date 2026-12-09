@@ -10,6 +10,21 @@ import OiSpaceKit
     var needsFocus = false
     private(set) var revealRequest: DocumentTable.Position?
     var cellMenu: DocumentTable.Position?
+    var cellMenuLinkRange: NSRange?
+    var linkEdit: LinkEdit?
+    @ObservationIgnored var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    struct LinkEdit: Identifiable {
+        let id = UUID()
+        let position: DocumentTable.Position
+        let rowID: UUID
+        let columnID: UUID
+        let cell: DocumentTable.Cell
+        let range: NSRange
+        let originalURL: URL?
+        var display: String { (cell.text as NSString).substring(with: range) }
+        var allowsCard: Bool { range == NSRange(location: 0, length: cell.text.utf16.count) }
+    }
     var settingsVisible = false
     @ObservationIgnored weak var editor: TableCellText?
     @ObservationIgnored weak var resizingBoundary: TablePointer.Region?
@@ -44,11 +59,11 @@ import OiSpaceKit
         for pointer in [NSCursor.resizeLeftRight, .closedHand, .openHand, .pointingHand, .arrow] {
             if hits.contains(where: { $0 === pointer }) { return pointer }
         }
-        let overText = mountedCells.allObjects.contains { cell in
-            cell.window != nil && cell.isEditable && !cell.isHiddenOrHasHiddenAncestor &&
-                cell.textCursorRegion.contains(cell.convert(point, from: nil))
+        for cell in mountedCells.allObjects where cell.window != nil && cell.isEditable && !cell.isHiddenOrHasHiddenAncestor {
+            let local = cell.convert(point, from: nil)
+            if cell.textCursorRegion.contains(local) { return cell.link(at: local) == nil ? .iBeam : .pointingHand }
         }
-        return overText ? .iBeam : .arrow
+        return .arrow
     }
 
     func consumeRevealRequest() { revealRequest = nil }
@@ -58,6 +73,7 @@ import OiSpaceKit
         if let selected, !value.contains(selected) { clearSelection() }
         if let anchor, !value.contains(anchor) { self.anchor = selected }
         if let cellMenu, !value.contains(cellMenu) { self.cellMenu = nil }
+        if let request = linkEdit, !matches(request) { linkEdit = nil }
     }
 
     @discardableResult func change(_ name: String, _ update: (inout DocumentTable) -> Void) -> Bool {
@@ -75,7 +91,8 @@ import OiSpaceKit
         else if anchor == nil { anchor = selected ?? cell }
         selected = cell
         revealRequest = reveal ? cell : nil
-        editing = edit && !extend
+        let value = table.rows[cell.row].cells[cell.column]
+        editing = edit && !extend && !(value.linkCard == true && value.wholeCellLink != nil)
         needsFocus = editing
         if editing {
             mountedCells.allObjects.first { $0.input?.position == cell && $0.window != nil }?.focusIfRequested()
@@ -93,16 +110,63 @@ import OiSpaceKit
         select(selected, edit: false)
     }
 
-    func openCellMenu(at cell: DocumentTable.Position) {
+    func openCellMenu(at cell: DocumentTable.Position, linkRange: NSRange? = nil) {
         guard table.contains(cell), editor?.hasMarkedText() != true else { return }
         if selected != cell && range.map({ $0.rows.contains(cell.row) && $0.columns.contains(cell.column) }) != true {
             select(cell, edit: false)
         }
-        cellMenu = cell
+        cellMenu = cell; cellMenuLinkRange = linkRange
+    }
+
+    func editLink(at position: DocumentTable.Position, range preferred: NSRange? = nil) {
+        guard table.contains(position), editor?.hasMarkedText() != true else { return }
+        let cell = table.rows[position.row].cells[position.column]
+        let whole = NSRange(location: 0, length: cell.text.utf16.count)
+        let range = preferred.flatMap { Range($0, in: cell.text) != nil ? $0 : nil } ?? whole
+        let existing = cell.webLinks.first { link in
+            range.length == 0 ? (NSLocationInRange(range.location, link.range) || range.location == NSMaxRange(link.range))
+                : NSIntersectionRange(link.range, range) == range
+        }
+        let target = existing?.range ?? range
+        editor?.closeSelectionFormatting()
+        cellMenu = nil; cellMenuLinkRange = nil
+        linkEdit = LinkEdit(position: position, rowID: table.rows[position.row].id, columnID: table.columns[position.column].id,
+                            cell: cell, range: target, originalURL: existing?.url)
+    }
+
+    func saveLink(_ request: LinkEdit, url: URL, display: String, asCard: Bool) {
+        guard matches(request) else { linkEdit = nil; return }
+        var cell = request.cell
+        guard cell.setLink(url, display: display, at: request.range, asCard: asCard) else { return }
+        if replaceLinkCell(request, with: cell), cell.linkCard == true { stopEditing() }
+    }
+
+    func removeLink(_ request: LinkEdit) {
+        var cell = request.cell
+        cell.removeLink(at: request.range)
+        _ = replaceLinkCell(request, with: cell)
+    }
+
+    func follow(_ url: URL) {
+        if let safe = DocumentTable.Cell.explicitURL(url.absoluteString) { openURL(safe) }
+    }
+
+    private func matches(_ request: LinkEdit) -> Bool {
+        let point = request.position
+        return table.contains(point) && table.rows[point.row].id == request.rowID && table.columns[point.column].id == request.columnID
+            && table.rows[point.row].cells[point.column] == request.cell
+    }
+
+    @discardableResult private func replaceLinkCell(_ request: LinkEdit, with cell: DocumentTable.Cell) -> Bool {
+        guard matches(request) else { linkEdit = nil; return false }
+        let point = request.position
+        let saved = change("编辑链接") { $0.rows[point.row].cells[point.column] = cell }
+        if saved { linkEdit = nil }
+        return saved
     }
 
     func clearSelection() {
-        editing = false; needsFocus = false; selected = nil; anchor = nil; revealRequest = nil; cellMenu = nil; settingsVisible = false
+        editing = false; needsFocus = false; selected = nil; anchor = nil; revealRequest = nil; cellMenu = nil; cellMenuLinkRange = nil; linkEdit = nil; settingsVisible = false
     }
 
     func moveDown() {
@@ -168,14 +232,12 @@ struct DocumentTableView: View {
     private enum CellPanel { case actions, color, alignment }
     @State private var cellPanel: CellPanel = .actions
     @State private var axisMenu: AxisMenu?
-    @State private var addLink = false
-    @State private var link = ""
     @Namespace private var gridCoordinates
 
     private enum AxisMenu: Equatable { case row(UUID), column(UUID) }
     private struct StructureDrag { let source: AxisMenu; let target: Int }
     private struct Resize { let index: Int; let start: CGFloat; var width: CGFloat; let widths: [CGFloat] }
-    private static let minimumRowHeight: CGFloat = 36
+    private static let minimumRowHeight: CGFloat = 38
     static let sideGutter: CGFloat = 24
     private static let topGutter: CGFloat = 24
     private static let bottomGutter: CGFloat = 20
@@ -186,6 +248,7 @@ struct DocumentTableView: View {
 
     @MainActor struct Rows {
         let heights: [CGFloat]
+        let cellHeights: [[CGFloat]]
         let viewport: CGFloat
         let contentHeight: CGFloat
         var scrollsVertically: Bool { contentHeight > viewport }
@@ -193,17 +256,19 @@ struct DocumentTableView: View {
     }
 
     static func rows(_ table: DocumentTable, widths: [CGFloat]) -> Rows {
-        let heights = table.rows.enumerated().map { row, value in
-            value.cells.enumerated().reduce(minimumRowHeight) { height, pair in
-                let (column, cell) = pair
-                guard !cell.text.isEmpty else { return height }
+        let cellHeights = table.rows.enumerated().map { row, value in
+            value.cells.enumerated().map { column, cell in
+                if cell.linkCard == true, cell.wholeCellLink != nil { return TableCellTypography.cardRowHeight }
+                guard !cell.text.isEmpty else { return TableCellTypography.emptyHeight }
                 let header = (row == 0 && table.headerRow) || (column == 0 && table.headerColumn)
-                return max(height, TableCellTypography.height(cell, width: widths[column], header: header,
-                                                              alignment: cell.alignment ?? table.columns[column].alignment))
+                return TableCellTypography.height(cell, width: widths[column], header: header,
+                                                  alignment: cell.alignment ?? table.columns[column].alignment)
             }
         }
+        let heights = cellHeights.map { max(minimumRowHeight, $0.max() ?? 0) }
         let contentHeight = heights.reduce(0, +)
-        return Rows(heights: heights, viewport: min(contentHeight, maximumViewport, max(minimumViewport, heights.max() ?? 0)), contentHeight: contentHeight)
+        return Rows(heights: heights, cellHeights: cellHeights,
+                    viewport: min(contentHeight, maximumViewport, max(minimumViewport, heights.max() ?? 0)), contentHeight: contentHeight)
     }
 
     static func isBlankFooter(_ point: NSPoint, in frame: NSRect, table: DocumentTable) -> Bool {
@@ -264,12 +329,7 @@ struct DocumentTableView: View {
         .onChange(of: dragging) { _, active in
             if !active { drag = nil; rangeOrigin = nil }
         }
-        .alert("单元格链接", isPresented: $addLink) {
-            TextField("网址", text: $link)
-            Button("取消", role: .cancel) {}
-            Button("应用") { format(.link(DocumentEmbed.webURL(link))) }
-                .disabled(!link.isEmpty && DocumentEmbed.webURL(link) == nil)
-        }
+
     }
 
     private func columnWidths(_ available: CGFloat, table: DocumentTable) -> [CGFloat] {
@@ -339,22 +399,39 @@ struct DocumentTableView: View {
         let editing = session.editing && session.selected == point
         let fill: Color = value.color.map { Color(rgb: $0).opacity(0.22) }
             ?? (header ? .shell : table.style == .striped && point.row % 2 == 1 ? .shell.opacity(0.55) : .clear)
-        return TableCellEditor(cell: value, header: header, alignment: alignment, position: point, session: session, onChange: { new in
+        let extraInset = table.verticalAlignment == .center
+            ? max(0, (rows.heights[point.row] - rows.cellHeights[point.row][point.column]) / 2) : 0
+        let cardLink = value.linkCard == true ? value.wholeCellLink : nil
+        return TableCellEditor(cell: value, header: header, alignment: alignment,
+                               verticalInset: TableCellTypography.inset.height + extraInset,
+                               position: point, session: session, onChange: { new in
             session.change("编辑单元格") {
                 guard $0.contains(point), $0.rows[point.row].id == rowID,
                       $0.columns[point.column].id == column.id else { return }
                 $0.rows[point.row].cells[point.column] = new
             }
         }, move: session.move, exit: session.stopEditing, pasteGrid: session.paste, undo: session.undo)
+            .opacity(cardLink != nil ? 0 : 1)
+            .allowsHitTesting(cardLink == nil)
+            .accessibilityHidden(cardLink != nil)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .frame(width: widths[point.column], height: rows.heights[point.row])
+            .overlay {
+                if let cardLink {
+                    TableLinkCard(title: value.text, url: cardLink.url, alignment: alignment,
+                                  pointer: TablePointer(cursor: .pointingHand, session: session),
+                                  open: { session.follow(cardLink.url) }, edit: { session.editLink(at: point) })
+                        .padding(.horizontal, 4)
+                        .frame(maxHeight: .infinity, alignment: table.verticalAlignment == .top ? .top : .center)
+                }
+            }
             .background {
                 Rectangle().fill(fill)
                 if selected { Rectangle().fill(editing ? Color.picked.opacity(0.64) : Color.tintBlue.opacity(0.82)) }
             }
             .overlay(alignment: .bottom) { Rectangle().fill(Color.rule).frame(height: 1).allowsHitTesting(false) }
             .overlay(alignment: .leading) {
-                Rectangle().fill(Color.rule.opacity(point.column == 0 || table.style == .grid ? 1 : 0.60)).frame(width: 1).allowsHitTesting(false)
+                Rectangle().fill(Color.rule.opacity(point.column == 0 || table.style == .grid ? 1 : 0.35)).frame(width: 1).allowsHitTesting(false)
             }
             .overlay(alignment: .trailing) {
                 if point.column == widths.count - 1 { Rectangle().fill(Color.rule).frame(width: 1).allowsHitTesting(false) }
@@ -386,9 +463,18 @@ struct DocumentTableView: View {
             }
             .onHover { if $0 { hoveredCell = point } }
             .accessibilityAction(named: Text("单元格操作")) { session.openCellMenu(at: point) }
-            .popover(isPresented: Binding(get: { session.cellMenu == point }, set: {
-                if !$0, session.cellMenu == point { session.cellMenu = nil }
-            }), arrowEdge: .bottom) { cellMenu }
+            .popover(isPresented: Binding(get: { session.cellMenu == point || session.linkEdit?.position == point }, set: {
+                if !$0 {
+                    if session.cellMenu == point { session.cellMenu = nil }
+                    if session.linkEdit?.position == point { session.linkEdit = nil }
+                }
+            }), arrowEdge: .bottom) {
+                if let request = session.linkEdit, request.position == point {
+                    TableLinkEditor(request: request, apply: { session.saveLink(request, url: $0, display: $1, asCard: $2) },
+                                    remove: { session.removeLink(request) }, open: session.follow,
+                                    close: { session.linkEdit = nil }).id(request.id)
+                } else { cellMenu }
+            }
     }
 
     private func noteHover(row: Int? = nil, column: Int? = nil) {
@@ -514,6 +600,13 @@ struct DocumentTableView: View {
                 menuAction(style.label, "tablecells", selected: table.style == style) { session.change("表格样式") { $0.style = style } }
             }
             ActionMenuDivider()
+            menuAction("垂直居中", "align.vertical.center", selected: table.verticalAlignment == .center) {
+                session.change("表格垂直对齐") { $0.verticalAlignment = .center }
+            }
+            menuAction("顶部对齐", "align.vertical.top", selected: table.verticalAlignment == .top) {
+                session.change("表格垂直对齐") { $0.verticalAlignment = .top }
+            }
+            ActionMenuDivider()
             menuAction("首行表头", "tablecells", selected: table.headerRow) { session.change("首行表头") { $0.headerRow.toggle() } }
             menuAction("首列表头", "tablecells", selected: table.headerColumn) { session.change("首列表头") { $0.headerColumn.toggle() } }
             menuAction("宽表", "arrow.left.and.right", selected: table.wide) { session.change("表格宽度") { $0.wide.toggle() } }
@@ -527,7 +620,12 @@ struct DocumentTableView: View {
             ActionMenu(width: 184) {
                 menuAction("粗体", "bold") { format(.bold) }
                 menuAction("行内代码", "chevron.left.forwardslash.chevron.right") { format(.code) }
-                menuAction("链接", "link") { link = ""; addLink = true }
+                if let point = session.cellMenu, session.table.contains(point) {
+                    let cell = session.table.rows[point.row].cells[point.column]
+                    Button { session.editLink(at: point, range: session.cellMenuLinkRange) } label: {
+                        ActionMenuRow(title: cell.webLinks.isEmpty ? "添加链接" : "编辑链接", icon: "link")
+                    }.buttonStyle(QuietButton())
+                }
                 Button { cellPanel = .color } label: { ActionMenuRow(title: "底色", icon: "paintpalette", indicator: "chevron.right") }
                     .buttonStyle(QuietButton())
                 Button { cellPanel = .alignment } label: { ActionMenuRow(title: "对齐", icon: "text.alignleft", indicator: "chevron.right") }

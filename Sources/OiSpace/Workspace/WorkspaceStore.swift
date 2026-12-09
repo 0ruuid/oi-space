@@ -19,6 +19,7 @@ import OiSpaceKit
         do {
             var initial = try file.load() ?? seed()
             for index in initial.spaces.indices { initial.spaces[index].removeFolderVisits() }
+            migrateMarkdown(in: &initial)
             data = initial
         } catch {
             canWrite = false
@@ -43,6 +44,7 @@ import OiSpaceKit
         var next = data
         next.spaces.append(contentsOf: incoming.spaces)
         if next.active == nil { next.active = incoming.active }
+        migrateMarkdown(in: &next)
         do { try file.save(next) }
         catch {
             for url in installed { try? FileManager.default.removeItem(at: url) }
@@ -50,6 +52,22 @@ import OiSpaceKit
         }
         data = next
         return incoming.spaces.count
+    }
+
+    private func migrateMarkdown(in library: inout Library) {
+        for i in library.spaces.indices {
+            for j in library.spaces[i].nodes.indices {
+                guard library.spaces[i].nodes[j].kind == .document, let source = library.spaces[i].nodes[j].markdownSource else { continue }
+                let original = library.spaces[i].nodes[j].blocks ?? []
+                let localEmbeds = original.compactMap(\.embed)
+                var blocks = MarkdownDocument.blocks(source) { url in
+                    localEmbeds.first { $0.file == url.lastPathComponent }
+                }
+                if blocks.last?.kind.isAtomic == true || blocks.last?.kind == .divider { blocks.append(Block()) }
+                library.spaces[i].nodes[j].blocks = blocks
+                library.spaces[i].nodes[j].markdownSource = nil
+            }
+        }
     }
 
     @discardableResult func editSpace(_ id: UUID, _ edit: (inout Library.Space) -> Bool) -> Bool {

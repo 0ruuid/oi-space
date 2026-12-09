@@ -15,19 +15,10 @@ struct DocumentPage: View {
     let node: Library.Node
     let attachment: (String) -> URL?
     let requestEmbed: (DocumentEmbed.Kind, DocumentEmbed?, @escaping (DocumentEmbed) -> Void) -> Void
-    let editingMarkdown: Bool
-    let closeMarkdown: () -> Void
-    let saveMarkdown: (String) -> Bool
     let save: ([Block]) -> Bool
     let rename: (String) -> Bool
 
     var body: some View {
-        if editingMarkdown {
-            MarkdownPage(title: node.title, source: node.markdownSource ?? MarkdownDocument.source(node.blocks ?? [], attachment: attachment), save: saveMarkdown, close: closeMarkdown)
-        } else if let source = node.markdownSource {
-            StoredMarkdownPreview(source: source)
-        } else {
-            ParagraphEditor(title: node.title, blocks: node.blocks ?? [Block()], save: save, rename: rename, attachment: attachment, requestEmbed: requestEmbed)
-        }
+        ParagraphEditor(title: node.title, blocks: node.blocks ?? [Block()], save: save, rename: rename, attachment: attachment, requestEmbed: requestEmbed)
     }
 }

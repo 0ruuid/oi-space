@@ -15,7 +15,7 @@ enum SnapshotFixture {
             }
         }
         if snapshots,
-           ["markdown-source", "markdown-preview"].contains(page ?? ""),
+           page == "markdown-blocks",
            let i = example.nodes.firstIndex(where: { $0.id == example.selection }) {
             example.nodes[i].markdownSource = """
             # 项目说明

@@ -5,21 +5,31 @@ import cmark_gfm_extensions
 public enum MarkdownDocument {
     private static let registered: Void = cmark_gfm_core_extensions_ensure_registered()
 
-    /// GFM preview only. cmark's safe output mode omits raw HTML and unsafe links.
-    public static func html(_ source: String) -> String {
+    typealias Node = UnsafeMutablePointer<cmark_node>
+
+    static func parse<Result>(_ source: String, forHTML: Bool = false,
+                              _ body: (Node, UnsafeMutablePointer<cmark_parser>, Int32) -> Result) -> Result? {
         _ = registered
-        let options = CMARK_OPT_FOOTNOTES | CMARK_OPT_STRIKETHROUGH_DOUBLE_TILDE
-        guard let parser = cmark_parser_new(options) else { return "" }
+        let options = CMARK_OPT_STRIKETHROUGH_DOUBLE_TILDE | (forHTML ? CMARK_OPT_FOOTNOTES : 0)
+        guard let parser = cmark_parser_new(options) else { return nil }
         defer { cmark_parser_free(parser) }
-        for name in ["table", "strikethrough", "autolink", "tagfilter", "tasklist"] {
+        let extensions = ["table", "strikethrough", "tasklist"] + (forHTML ? ["autolink", "tagfilter"] : [])
+        for name in extensions {
             if let syntax = cmark_find_syntax_extension(name) { cmark_parser_attach_syntax_extension(parser, syntax) }
         }
         source.withCString { cmark_parser_feed(parser, $0, source.utf8.count) }
-        guard let node = cmark_parser_finish(parser) else { return "" }
-        defer { cmark_node_free(node) }
-        guard let result = cmark_render_html(node, options, cmark_parser_get_syntax_extensions(parser)) else { return "" }
-        defer { free(result) }
-        return String(cString: result)
+        guard let root = cmark_parser_finish(parser) else { return nil }
+        defer { cmark_node_free(root) }
+        return body(root, parser, options)
+    }
+
+    /// Safe HTML rendering for exports and format checks.
+    public static func html(_ source: String) -> String {
+        parse(source, forHTML: true) { root, parser, options in
+            guard let result = cmark_render_html(root, options, cmark_parser_get_syntax_extensions(parser)) else { return "" }
+            defer { free(result) }
+            return String(cString: result)
+        } ?? ""
     }
 
     public struct Marker: Equatable, Sendable {
@@ -72,7 +82,7 @@ public enum MarkdownDocument {
         return nil
     }
 
-    /// Export blocks without losing their inline formatting. Source-mode documents bypass this conversion.
+    /// Export blocks and inline formatting as Markdown.
     public static func source(_ blocks: [Block], attachment: (String) -> URL? = { _ in nil }) -> String {
         var lines: [String] = []
         var previous: Block.Kind?
@@ -152,6 +162,33 @@ public enum MarkdownDocument {
     }
 
     private static func inline(_ block: Block) -> String {
+        let text = block.text as NSString
+        let links = (block.styles ?? []).filter { $0.format == .link && $0.url != nil && $0.start >= 0 && $0.start < text.length && $0.length > 0 }
+            .sorted { $0.start < $1.start }
+        guard !links.isEmpty else { return styledText(block) }
+        func segment(_ lower: Int, _ upper: Int) -> String {
+            var clipped = Block(text.substring(with: NSRange(location: lower, length: upper - lower)))
+            clipped.styles = (block.styles ?? []).compactMap { style in
+                guard style.format != .link, style.start >= 0, style.start < upper, style.length > 0 else { return nil }
+                let a = max(lower, style.start), b = min(upper, style.start + min(style.length, upper - style.start))
+                guard a < b else { return nil }
+                var run = style; run.start = a - lower; run.length = b - a
+                return run
+            }
+            return styledText(clipped)
+        }
+        var output = "", offset = 0
+        for link in links where link.start >= offset {
+            let end = link.start + min(link.length, text.length - link.start)
+            output += segment(offset, link.start)
+            if let destination = linkedURL(link.url) { output += "[\(segment(link.start, end))](<\(destination.absoluteString)>)" }
+            else { output += segment(link.start, end) }
+            offset = end
+        }
+        return output + segment(offset, text.length)
+    }
+
+    private static func styledText(_ block: Block) -> String {
         let text = block.text
         let styles = block.styles ?? []
         let formats: [Block.Format] = [.bold, .italic, .strike, .inlineCode]
@@ -172,6 +209,6 @@ public enum MarkdownDocument {
     }
 
     private static func delimiter(_ format: Block.Format) -> String {
-        switch format { case .bold: "**"; case .italic: "*"; case .strike: "~~"; case .inlineCode: "`"; case .underline, .textColor, .highlight: "" }
+        switch format { case .bold: "**"; case .italic: "*"; case .strike: "~~"; case .inlineCode: "`"; case .underline, .textColor, .highlight, .link: "" }
     }
 }
