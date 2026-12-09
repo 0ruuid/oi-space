@@ -29,7 +29,6 @@ struct ContentView: View {
     @State private var treeHeight: CGFloat = 0
     @State private var spaceSlide: SpaceSlide?
     @State private var queuedSpace: UUID?
-    @State private var hoveredRow: UUID?
     @State private var showingSearch = false
     @State private var selectedTask: UUID?
     @State private var requestedTaskField: UUID?
@@ -522,7 +521,7 @@ struct ContentView: View {
         withTransaction(Transaction(animation: nil)) {
             guard store.activate(id) else { offset = 0; return }
             resetPageOverlays()
-            treeDrag = nil; treeFrames = [:]; hoveredRow = nil
+            treeDrag = nil; treeFrames = [:]
             guard !reduceMotion, sidebar else { offset = 0; return }
             let direction = b > a ? 1 : -1
             // Rebase a live swipe around the incoming tree as the workspace changes.
@@ -557,7 +556,8 @@ struct ContentView: View {
                 ScrollView {
                     VStack(spacing: 2) {
                         ForEach(space.treeRows()) { row in
-                            treeRow(row.node, depth: row.depth, space: space, interactive: interactive, proxy: proxy).id(row.id)
+                            treeRow(row.node, depth: row.depth, space: space, interactive: interactive, proxy: proxy)
+                                .id(row.id).transition(reduceMotion ? .identity : .opacity)
                         }
                         if space.nodes.isEmpty {
                             Text("创建文件夹、文档或看板").font(.caption).foregroundStyle(Color.sub)
@@ -593,39 +593,15 @@ struct ContentView: View {
     }
 
     @ViewBuilder private func treeRow(_ node: Library.Node, depth: Int, space: Library.Space, interactive: Bool, proxy: ScrollViewProxy) -> some View {
-        let selected = space.selection == node.id
-        let row = HStack(spacing: 2) {
-            if node.kind == .folder {
-                Button { toggleFolder(space, node.id) } label: {
-                    Image(systemName: space.expanded.contains(node.id) ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold)).frame(width: 16, height: 24).contentShape(Rectangle())
-                }.buttonStyle(QuietButton(hoverFill: .clear)).foregroundStyle(Color.sub).accessibilityLabel("展开或收起\(node.title)")
-            } else { Color.clear.frame(width: 16, height: 24) }
-            HStack(spacing: 4) {
-                if interactive {
-                    Button { editingNodeIcon = node.id } label: {
-                        NodeIcon(node: node).frame(width: 20, height: 24).contentShape(Rectangle())
-                    }.buttonStyle(QuietButton()).help("更换图标").accessibilityLabel("更换「\(node.title)」的图标")
-                } else {
-                    NodeIcon(node: node).frame(width: 20, height: 24)
-                }
-                Button {
-                    if node.kind == .folder { toggleFolder(space, node.id) }
-                    else { select(node.id, in: space) }
-                } label: {
-                    Text(node.title).lineLimit(1).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(QuietButton(hoverFill: .clear)).accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            if interactive, node.kind == .folder {
-                addMenu(space, node.id, label: "在\(node.title)中新建")
-                    .opacity(selected || hoveredRow == node.id ? 1 : 0.55)
-            }
+        let row = SidebarPageRow(node: node, depth: depth, selected: space.selection == node.id,
+                                 expanded: space.expanded.contains(node.id),
+                                 isDropTarget: treeDrag?.target == SidebarTreeDrop(id: node.id, zone: .inside),
+                                 interactive: interactive, revealsActions: treeDrag == nil, action: {
+            if node.kind == .folder { toggleFolder(space, node.id) }
+            else { select(node.id, in: space) }
+        }) { close in
+            ActionMenu(heading: "新建页面", width: 184) { createRows(space, node.id, close: close) }
         }
-        .padding(.leading, CGFloat(min(depth, 8) * 12 + 4)).padding(.trailing, 4)
-        .background(treeDrag?.target == SidebarTreeDrop(id: node.id, zone: .inside) ? Color.tintBlue : selected ? Color.picked : hoveredRow == node.id ? Color.picked.opacity(0.5) : .clear,
-                    in: RoundedRectangle(cornerRadius: Corners.navigation))
-        .onHover { if interactive { hoveredRow = $0 ? node.id : (hoveredRow == node.id ? nil : hoveredRow) } }
         if interactive {
             row
                 .contentShape(Rectangle())
@@ -844,7 +820,7 @@ struct ContentView: View {
 
     private func delete(_ request: DeleteRequest) {
         withAnimation(reduceMotion ? nil : Motion.settle) {
-            if request.remove() { hoveredRow = nil }
+            _ = request.remove()
             deleteRequest = nil
         }
     }
@@ -855,7 +831,9 @@ struct ContentView: View {
         }
     }
     private func toggleFolder(_ space: Library.Space, _ key: UUID) {
-        store.editSpace(space.id) { if !$0.expanded.insert(key).inserted { $0.expanded.remove(key) }; return true }
+        withAnimation(reduceMotion ? nil : Motion.settle) {
+            _ = store.editSpace(space.id) { if !$0.expanded.insert(key).inserted { $0.expanded.remove(key) }; return true }
+        }
     }
     @discardableResult private func move(_ id: UUID, space: Library.Space, parent: UUID?, before: UUID?) -> Bool {
         store.editSpace(space.id) { $0.move(id, into: parent, before: before) }
