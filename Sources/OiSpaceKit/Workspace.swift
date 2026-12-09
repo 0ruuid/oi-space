@@ -14,6 +14,13 @@ public struct Library: Codable, Equatable, Sendable {
         return true
     }
 
+    @discardableResult public mutating func removeSpace(_ id: UUID) -> Bool {
+        guard let index = spaces.firstIndex(where: { $0.id == id }) else { return false }
+        spaces.remove(at: index)
+        if active == id { active = spaces.isEmpty ? nil : spaces[min(index, spaces.count - 1)].id }
+        return true
+    }
+
     public enum ItemIcon: Codable, Equatable, Sendable {
         case emoji(String), image(Data), symbol(String)
     }
@@ -193,6 +200,42 @@ public struct Library: Codable, Equatable, Sendable {
             state.items[i].index += delta
             apply(state); return true
         }
+        /// A restored workspace has independent page identities, but keeps its layout and tab history.
+        func restoredCopy() throws -> Space {
+            let state = session
+            let nodeIDs = Set(nodes.map(\.id))
+            let folders = Set(nodes.filter { $0.kind == .folder }.map(\.id))
+            let visits = state.items + state.closed
+            guard nodeIDs.count == nodes.count,
+                  Set(treeRows(expanded: folders).map(\.id)) == nodeIDs,
+                  Set(visits.map(\.id)).count == visits.count,
+                  visits.allSatisfy({ tab in
+                      tab.pages.indices.contains(tab.index) && tab.pages.allSatisfy { $0.map(nodeIDs.contains) ?? true }
+                  }), state.active.map({ id in state.items.contains { $0.id == id } }) ?? state.items.isEmpty else {
+                throw WorkspaceBackup.Failure.invalidBackup
+            }
+            let pages = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, UUID()) })
+            func mapPage(_ id: UUID?) -> UUID? { id.flatMap { pages[$0] } }
+            let tabIDs = Dictionary(uniqueKeysWithValues: visits.map { ($0.id, UUID()) })
+            func remap(_ tab: Tab) -> Tab {
+                var updated = Tab(nil, id: tabIDs[tab.id]!)
+                updated.pages = tab.pages.map(mapPage)
+                updated.index = tab.index
+                return updated
+            }
+            var copy = self
+            copy.id = UUID()
+            for index in copy.nodes.indices {
+                let node = copy.nodes[index]
+                copy.nodes[index].id = pages[node.id]!
+                copy.nodes[index].parent = mapPage(node.parent)
+            }
+            copy.expanded = Set(expanded.compactMap { pages[$0] })
+            copy.apply(TabState(items: state.items.map(remap), active: state.active.flatMap { tabIDs[$0] }, closed: state.closed.map(remap)))
+            copy.removeFolderVisits()
+            return copy
+        }
+
         public init(_ title: String) { self.title = title }
 
         public struct TreeRow: Identifiable, Sendable {

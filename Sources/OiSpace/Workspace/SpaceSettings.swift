@@ -32,12 +32,16 @@ struct SpaceEditor: View {
     @State private var title: String
     @State private var icon: Library.Space.Icon?
     @State private var error: String?
+    let canDelete: Bool
+    let delete: () -> Void
     let save: (String, Library.Space.Icon?) -> Bool
 
-    init(space: Library.Space, save: @escaping (String, Library.Space.Icon?) -> Bool) {
+    init(space: Library.Space, canDelete: Bool, delete: @escaping () -> Void, save: @escaping (String, Library.Space.Icon?) -> Bool) {
         self.space = space
         _title = State(initialValue: space.title)
         _icon = State(initialValue: space.icon)
+        self.canDelete = canDelete
+        self.delete = delete
         self.save = save
     }
 
@@ -56,9 +60,14 @@ struct SpaceEditor: View {
             EmojiGrid(icon: icon) { icon = .emoji($0); error = nil }
             if let error { Text(error).font(.caption).foregroundStyle(Color.red) }
             HStack(spacing: 8) {
+                Button(action: delete) {
+                    Label("删除工作区", systemImage: "trash")
+                        .font(.system(size: 13)).foregroundStyle(Color.red)
+                        .padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                }.buttonStyle(QuietButton()).disabled(!canDelete)
+                Spacer(minLength: 0)
                 SheetButton(title: "上传图片", action: pickImage)
                 SheetButton(title: "恢复默认") { icon = nil; error = nil }.disabled(icon == nil)
-                Spacer(minLength: 0)
                 SheetButton(title: "保存", primary: true, action: commit)
                     .disabled(cleanTitle.isEmpty || (cleanTitle == space.title && icon == space.icon))
             }

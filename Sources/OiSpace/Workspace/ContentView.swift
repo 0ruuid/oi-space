@@ -177,6 +177,13 @@ struct ContentView: View {
             if snapshot("markdown-source") || snapshot("markdown-preview") { markdownEditor = node?.id }
         }
         .onChange(of: node?.id) { _, _ in resetPageOverlays() }
+        .onChange(of: store.data.active) { old, _ in
+            // Settings can remove the workspace currently shown by this window.
+            guard let old, !store.data.spaces.contains(where: { $0.id == old }) else { return }
+            offset = 0; spaceSlide = nil; queuedSpace = nil
+            treeDrag = nil; treeFrames = [:]
+            prompt = nil; deleteRequest = nil; pendingEmbed = nil; embedRequest = nil
+        }
         .onChange(of: embedRequest?.id) { _, id in if id == nil { finishEmbed() } }
         .alert("本地数据", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("好") { store.error = nil }
@@ -466,6 +473,10 @@ struct ContentView: View {
                                 ActionMenuRow(title: mode.title, icon: mode.symbol, indicator: appearance == mode ? "checkmark" : nil)
                             }.buttonStyle(QuietButton()).accessibilityAddTraits(appearance == mode ? .isSelected : [])
                         }
+                        ActionMenuDivider()
+                        Button { close(); askToDeleteSpace(current) } label: {
+                            ActionMenuRow(title: "删除工作区", icon: "trash", destructive: true)
+                        }.buttonStyle(QuietButton()).disabled(!store.canWrite)
                     }
                 }
             } else {
@@ -803,6 +814,13 @@ struct ContentView: View {
             store.change { $0.spaces.append(space); $0.active = space.id; return true }
         }
     }
+    private func askToDeleteSpace(_ space: Library.Space) {
+        deleteRequest = DeleteRequest(kind: "工作区", title: space.title,
+                                      consequence: "此工作区中的所有内容都会一并删除。") {
+            store.change { $0.removeSpace(space.id) }
+        }
+    }
+
     private func askToDelete(_ node: Library.Node, in space: Library.Space) {
         let ids = space.subtreeIDs(of: node.id)
         guard !ids.isEmpty else { return }

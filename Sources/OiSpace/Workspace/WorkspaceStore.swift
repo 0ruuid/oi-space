@@ -35,6 +35,23 @@ import OiSpaceKit
         catch { self.error = "无法保存：\(error.localizedDescription)"; return false }
     }
 
+    func restore(_ backup: WorkspaceBackup.Import) throws -> Int {
+        guard canWrite else { throw CocoaError(.fileWriteNoPermission) }
+        let incoming = backup.library
+        guard !incoming.spaces.isEmpty else { return 0 }
+        let installed = try backup.installAttachments(in: attachments)
+        var next = data
+        next.spaces.append(contentsOf: incoming.spaces)
+        if next.active == nil { next.active = incoming.active }
+        do { try file.save(next) }
+        catch {
+            for url in installed { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        data = next
+        return incoming.spaces.count
+    }
+
     @discardableResult func editSpace(_ id: UUID, _ edit: (inout Library.Space) -> Bool) -> Bool {
         change { library in
             guard let index = library.spaces.firstIndex(where: { $0.id == id }) else { return false }
