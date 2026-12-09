@@ -13,3 +13,5 @@ xcuserdata/
 *.icns
 /Resources/Assets.car
 /shots/
+*.dmg
+*.dmg.sha256
